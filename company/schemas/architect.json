@@ -43,7 +43,8 @@
     "required": [
      "command",
      "result"
-    ]
+    ],
+    "additionalProperties": false
    }
   },
   "evidence": {
@@ -117,7 +118,8 @@
      "acceptance",
      "test",
      "depends_on"
-    ]
+    ],
+    "additionalProperties": false
    }
   }
  },
@@ -132,5 +134,6 @@
   "requires_decision",
   "next_action",
   "tasks"
- ]
+ ],
+ "additionalProperties": false
 }

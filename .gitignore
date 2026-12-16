@@ -4,6 +4,7 @@ __pycache__/
 .DS_Store
 # secrets and runtime data: never commit
 9router.key
+chains.local.json
 postiz.env
 postiz_media.json
 .env

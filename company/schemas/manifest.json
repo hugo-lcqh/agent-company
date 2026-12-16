@@ -43,7 +43,8 @@
     "required": [
      "command",
      "result"
-    ]
+    ],
+    "additionalProperties": false
    }
   },
   "evidence": {
@@ -75,5 +76,6 @@
   "risks",
   "requires_decision",
   "next_action"
- ]
+ ],
+ "additionalProperties": false
 }

@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""crew <role> "<brief>" [<role> "<brief>" ...] — run company workers through an official agent CLI (Codex / Antigravity).
+
+Each role has a chain of {engine, model, effort}; the first entry that returns a manifest wins.
+Exhausted engines enter a short local cooldown so back-to-back tasks skip known-dead quotas immediately.
+A failed entry falls through to the next only if its target git scope remains untouched.
+Prints one compact manifest line (evidence moved to a file), then one status line.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+COMPANY = Path(os.environ.get("CREW_COMPANY_DIR", "~/.claude/company")).expanduser()
+RUNS = Path(os.environ.get("CREW_RUNS_DIR", "~/.cache/company-runs")).expanduser()
+COOLDOWNS = RUNS / "cooldowns.json"
+LEDGER_DB = (
+    Path(os.environ["CREW_LEDGER_DB"]).expanduser()
+    if os.environ.get("CREW_LEDGER_DB", "").strip()
+    else RUNS / "ledger.sqlite"
+)
+WRITES_RUNS = {"architect", "strategist"}  # only planners may write into RUNS
+MARKETING_ROLES = {"strategist", "seo_writer", "copywriter", "social", "designer", "qc"}
+CODEX_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+SUBCOMMANDS = {"status", "needs-you", "gate", "health", "memory"}
+_CLEAN_ENV_ALLOWLIST = ("HOME", "PATH", "TERM", "USER", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME")
+_FORBIDDEN_WORKER_ENV_RE = re.compile(
+    r"(?:KEY|SECRET|TOKEN|PASSWORD|^POSTIZ_|^ZALO)",
+    re.IGNORECASE,
+)
+MAX_ERROR_SCAN_CHARS = 65_536
+FILES_CLAUSE_RE = re.compile(
+    r"(?:^|[\n.]\s*)Files\s*:\s*(.+?)(?=\s+(?:Acceptance|Test|Goal|Spec|Depends_on)\s*:|\n|$)",
+    re.IGNORECASE,
+)
+SPEC_PATH_RE = re.compile(r"spec\s*:\s*([^\s)\"']+company-runs/[^\s)\"']+\.md)", re.IGNORECASE)
+COOLDOWN_LOCK = threading.Lock()
+
+_REPO_COMPANY = Path(__file__).resolve().parent.parent / "company"
+for _path_entry in (str(_REPO_COMPANY), str(COMPANY)):
+    if _path_entry not in sys.path:
+        sys.path.insert(0, _path_entry)
+
+import tools  # noqa: E402  (stdlib-only at import time)
+from lib import engine_health, memory_guard, run_ledger  # noqa: E402
+
+QUOTA_RE = engine_health.QUOTA_RE
+ACCOUNT_BLOCKED_RE = engine_health.ACCOUNT_BLOCKED_RE
+RESET_RE = engine_health.RESET_RE
+
+
+def _ledger_db_path():
+    env_db = os.environ.get("CREW_LEDGER_DB", "").strip()
+    if env_db:
+        return Path(env_db).expanduser()
+    return LEDGER_DB
+
+
+def _ledger_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except (sqlite3.Error, OSError, ValueError, KeyError) as exc:
+        print(f"crew: ledger warning ({getattr(fn, '__name__', 'ledger')}): {exc}", file=sys.stderr)
+        return None
+
+
+def event(**fields):
+    """Append one line to RUNS/events.jsonl for viewers such as Habblaud (start / fail / end of each task)."""
+    line = json.dumps({"ts": int(time.time() * 1000), **fields}, ensure_ascii=False) + "\n"
+    try:
+        RUNS.mkdir(parents=True, exist_ok=True)
+        with open(RUNS / "events.jsonl", "a", encoding="utf-8") as f:
+            f.write(line)  # one small write in append mode: lines from parallel tasks do not interleave
+    except OSError:
+        pass  # a viewer feed must never break a worker run
+
+
+def load(name):
+    return json.loads((COMPANY / name).read_text(encoding="utf-8"))
+
+
+def workers():
+    merged = load("workers.json")
+    local = COMPANY / "workers.local.json"  # per-machine prompt / description / chain overrides from Habblaud UI
+    if local.exists():
+        try:
+            overrides = json.loads(local.read_text(encoding="utf-8"))
+            if isinstance(overrides, dict):
+                for role, patch in overrides.items():
+                    if role in merged and isinstance(patch, dict):
+                        for key in ("prompt", "description", "chain", "readonly"):
+                            if key in patch and patch[key] is not None:
+                                merged[role] = {**merged[role], key: patch[key]}
+        except (OSError, ValueError):
+            pass
+    return merged
+
+
+def chains():
+    merged = load("chains.json")
+    local = COMPANY / "chains.local.json"  # per-machine override (chains and/or {"roles": {"coder": [...]}})
+    if local.exists():
+        try:
+            data = json.loads(local.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                merged.update(data)
+        except (OSError, ValueError):
+            pass
+    return merged
+
+
+def chain_for_role(role, spec, all_chains):
+    roles_map = all_chains.get("roles")
+    if isinstance(roles_map, dict) and isinstance(roles_map.get(role), list) and roles_map[role]:
+        return roles_map[role], f"*{role}"
+    direct = all_chains.get(f"role:{role}")
+    if isinstance(direct, list) and direct:
+        return direct, f"*{role}"
+    return all_chains[spec["chain"]], spec["chain"]
+
+
+def seconds(text):
+    match = re.fullmatch(r"(\d+)([smh]?)", text.strip())
+    if not match:
+        sys.exit(f"crew: bad duration {text!r} (use 45m, 90s, 1h, or 0)")
+    return int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+
+
+def parse_cooldown_seconds(error_text):
+    """Return cooldown duration in seconds if error_text indicates quota/account exhaustion, else 0."""
+    try:
+        return engine_health.parse_cooldown_seconds(error_text)
+    except ValueError as exc:
+        sys.exit(f"crew: {exc}")
+
+
+def read_cooldowns(now=None):
+    now = time.time() if now is None else now
+    with COOLDOWN_LOCK:
+        try:
+            raw = json.loads(COOLDOWNS.read_text(encoding="utf-8")) if COOLDOWNS.is_file() else {}
+        except (OSError, ValueError):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("until", 0) > now}
+
+
+def record_cooldown(label, duration, reason="", now=None, outcome=None):
+    if duration <= 0:
+        return
+    now = time.time() if now is None else now
+    with COOLDOWN_LOCK:
+        try:
+            RUNS.mkdir(parents=True, exist_ok=True)
+            raw = json.loads(COOLDOWNS.read_text(encoding="utf-8")) if COOLDOWNS.is_file() else {}
+        except (OSError, ValueError):
+            raw = {}
+        active = {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("until", 0) > now}
+        entry_data = {"until": round(now + duration, 1), "reason": reason[:160]}
+        if outcome:
+            entry_data["outcome"] = outcome
+        active[label] = entry_data
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".cooldowns-", dir=str(RUNS))
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(active, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, COOLDOWNS)
+        except OSError:
+            pass
+
+
+def clear_cooldown(label):
+    with COOLDOWN_LOCK:
+        if not COOLDOWNS.is_file():
+            return
+        try:
+            raw = json.loads(COOLDOWNS.read_text(encoding="utf-8"))
+            if label in raw:
+                raw.pop(label, None)
+                COOLDOWNS.write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+
+
+def order_chain_with_cooldowns(chain_entries, role, task_meta, now=None, skipped_out=None):
+    """Return entries to attempt. Skips cooled-down engines unless every entry is cooled down (half-open probe)."""
+    now = time.time() if now is None else now
+    active = read_cooldowns(now)
+    if not active:
+        return list(chain_entries)
+    ready, cooled = [], []
+    for entry in chain_entries:
+        label = f"{entry['engine']}/{entry['model']}"
+        info = active.get(label)
+        if info:
+            cooled.append((info["until"], entry, label))
+        else:
+            ready.append(entry)
+    if ready:
+        for until, entry, label in cooled:
+            rem = max(1, int(until - now))
+            print(f"crew: {role} {label} skipped (cooldown {rem}s remaining)", file=sys.stderr)
+            event(event="cooldown_skip", engine=label.split("/")[0], model=label.split("/", 1)[1],
+                  remaining=rem, **task_meta)
+            if skipped_out is not None:
+                skipped_out.append((entry, rem))
+        return ready
+    # Half-open fallback: every entry in chain is cooled down -> probe the one expiring soonest.
+    cooled.sort(key=lambda item: item[0])
+    soonest_entry = cooled[0][1]
+    return [soonest_entry]
+
+
+def extract_scope_files(brief, cwd):
+    """Extract relative file paths from a 'Files: ...' clause in brief for parallel-safe git status checks."""
+    match = FILES_CLAUSE_RE.search(brief or "")
+    if not match:
+        return []
+    raw = match.group(1).strip().rstrip(".")
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            items = json.loads(raw)
+            tokens = [str(x) for x in items if isinstance(x, str)]
+        except ValueError:
+            tokens = re.split(r"[,\s]+", raw.strip("[]"))
+    else:
+        tokens = [part.strip() for part in raw.split(",")] if "," in raw else raw.split()
+    root = Path(cwd).resolve()
+    scoped = []
+    for tok in tokens:
+        cleaned = tok.strip().strip("\"'`()[]").rstrip(".,;:")
+        if not cleaned or cleaned.lower() in ("none", "n/a", "[]", "-"):
+            continue
+        if any(ch in cleaned for ch in ("*", "?", " ")):
+            continue
+        candidate = (root / cleaned).resolve()
+        try:
+            rel = candidate.relative_to(root)
+        except ValueError:
+            continue
+        rel_str = str(rel)
+        if rel_str and rel_str != ".":
+            scoped.append(rel_str)
+    return sorted(set(scoped))
+
+
+def git_state(cwd, scope_files=None):
+    cmd = ["git", "status", "--porcelain"]
+    if scope_files:
+        cmd += ["--", *scope_files]
+    run = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return run.stdout if run.returncode == 0 else None
+
+
+def clean_env():
+    # Drop the desktop app's / shell's API keys so each CLI uses its own subscription login, never metered keys.
+    keep = list(_CLEAN_ENV_ALLOWLIST)
+    if os.environ.get("CREW_ALLOW_SSH_AGENT") == "1":
+        keep.append("SSH_AUTH_SOCK")
+    env = {
+        key: os.environ[key]
+        for key in keep
+        if key in os.environ and not _FORBIDDEN_WORKER_ENV_RE.search(key)
+    }
+    env["CREW_WORKER"] = "1"  # prevents a worker that sees global skills from invoking crew recursively
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def run_codex(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
+    effort = entry.get("effort", "high")
+    effort = "xhigh" if effort == "max" else effort if effort in CODEX_EFFORTS else "high"
+    sandbox_mode = "read-only" if readonly else "workspace-write"
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "last.json"
+        # workspace-write: edits only in cwd + dirs, no network, .git read-only; read-only: blocks all file writes.
+        # User config.toml and rules are ignored so worker sessions never recurse into `crew`.
+        cmd = ["codex", "exec", "-C", cwd, "--sandbox", sandbox_mode, "--skip-git-repo-check",
+               "--ignore-user-config", "--ignore-rules", "-m", entry["model"], "-c", f"model_reasoning_effort={effort}",
+               "--output-schema", schema, "-o", str(out)]
+        if not readonly:
+            for extra in dirs:
+                cmd += ["--add-dir", extra]
+        run = subprocess.run(cmd + ["-"], input=prompt, capture_output=True, text=True, timeout=timeout, env=clean_env())
+        if run.returncode != 0 or not out.exists():
+            return None, run.stderr
+        return json.loads(out.read_text(encoding="utf-8")), ""
+
+
+def run_agy(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
+    # Default mode + --sandbox: headless accept-edits auto-denies every shell command (no tests), and auto mode is
+    # not offered on every account. Note: agy's sandbox restricts the terminal only; crew's git-status check and
+    # the worker contract enforce file scope.
+    cmd = ["agy", "-p", prompt, "--output-format", "json", "--json-schema", schema, "--sandbox", "--model", entry["model"]]
+    if entry.get("effort"):  # most agy model IDs already carry their effort (e.g. -high) and reject --effort
+        cmd += ["--effort", entry["effort"]]
+    if not readonly:
+        for extra in dirs:
+            cmd += ["--add-dir", extra]
+    run = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                         timeout=timeout, env=clean_env())
+    try:
+        result = json.loads(run.stdout)
+    except ValueError:
+        return None, run.stderr
+    if result.get("status") == "ERROR":
+        return None, result.get("error", run.stderr)
+    manifest = result.get("structured_output") or result.get("response")
+    return (json.loads(manifest) if isinstance(manifest, str) else manifest), ""
+
+
+ENGINES = {"codex": run_codex, "agy": run_agy}
+
+
+def usage(all_workers, all_chains):
+    print('usage: crew <role> "<brief>" [<role> "<brief>" ...]   (several pairs run in parallel, in the current '
+          'directory)', file=sys.stderr)
+    for name, spec in all_workers.items():
+        entries, chain_label = chain_for_role(name, spec, all_chains)
+        first = entries[0]
+        print(f"  {name:18} {chain_label:9} {first['engine']}/{first['model']:22} {spec['description']}",
+              file=sys.stderr)
+    sys.exit(2)
+
+
+def build_workspace_note(cwd, role, readonly):
+    if readonly:
+        return f"Thư mục làm việc: {cwd} (vai trò CHỈ ĐỌC: tuyệt đối không tạo, sửa hay xoá bất kỳ file nào)."
+    if role in WRITES_RUNS:
+        return (f"Thư mục dự án: {cwd} (chỉ đọc để khảo sát; chỉ ghi đúng file kế hoạch/brief tại đường dẫn "
+                f"được giao dưới {RUNS}, không sửa file trong thư mục dự án).")
+    return f"Thư mục làm việc: {cwd} (mọi đường dẫn tương đối tính từ đây; chỉ tạo/sửa file trong phạm vi được giao)."
+
+
+def _safe_gate_text(text, max_len, fallback):
+    cleaned = run_ledger.sanitize_error_excerpt(text or "", max_len=max_len)
+    return cleaned if cleaned else fallback
+
+
+def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
+    """Run one role through its chain; return (exit code, text for stdout)."""
+    cwd = os.getcwd()
+    spec = workers[role]
+    readonly = bool(spec.get("readonly", False))
+    dirs = [str(RUNS)] if role in WRITES_RUNS else []
+    schema = COMPANY / "schemas" / f"{role}.json"
+    schema = str(schema if schema.exists() else COMPANY / "schemas/manifest.json")
+    # Task first: Codex/Habblaud session lists title the worker by the prompt's opening words.
+    ws_note = build_workspace_note(cwd, role, readonly)
+    prompt = f"{brief}\n\n{ws_note}\n\n---\n{spec['prompt']}\n\n{(COMPANY / 'contract.md').read_text(encoding='utf-8')}"
+    timeout = seconds(os.environ.get("CREW_TIMEOUT", "45m"))
+
+    # In parallel runs, scope git dirty-checks to this task's declared Files so sibling edits don't block fallback.
+    scope_files = extract_scope_files(brief, cwd) if parallel_count > 1 else None
+
+    manifest, used, started = None, None, time.time()
+    task = {"id": f"{os.getpid()}-{slot}-{role}-{int(started * 1000)}", "pid": os.getpid(), "role": role, "cwd": cwd,
+            "title": brief.strip().splitlines()[0][:120] if brief.strip() else role}
+
+    # Best-effort Run Ledger tracking (SQLite errors must never crash a worker)
+    slot_label = f"{role}-{slot}"
+    run_id, task_id = run_ledger.infer_run_and_task(
+        brief, role, cwd, slot_label, os.environ.get("CREW_RUN_ID")
+    )
+    cwd_path = Path(cwd)
+    if cwd_path.parent.name == ".orch-worktrees":
+        repo_path = str(cwd_path.parent.parent)
+        worktree_path = cwd
+    else:
+        repo_path = cwd
+        worktree_path = None
+    spec_match = SPEC_PATH_RE.search(brief or "")
+    spec_path = spec_match.group(1) if spec_match else None
+    run_kind = "marketing" if role in MARKETING_ROLES else "engineering"
+
+    safe_task_title = (
+        run_ledger.sanitize_error_excerpt(brief.strip().splitlines()[0], max_len=120)
+        if brief.strip()
+        else role
+    )
+    ledger = _ledger_call(run_ledger.RunLedger, _ledger_db_path())
+    if ledger is not None:
+        _ledger_call(
+            ledger.ensure_run,
+            run_id,
+            kind=run_kind,
+            repo_path=repo_path,
+            title=run_id,
+            spec_path=spec_path,
+        )
+        _ledger_call(
+            ledger.record_task_start,
+            run_id,
+            task_id,
+            role,
+            title=safe_task_title or task_id,
+            worktree_path=worktree_path,
+        )
+
+    role_chain, _ = chain_for_role(role, spec, all_chains)
+    skipped_entries = []
+    entries_to_try = order_chain_with_cooldowns(role_chain, role, task, skipped_out=skipped_entries)
+    if ledger is not None:
+        for skipped_entry, rem in skipped_entries:
+            skip_att = _ledger_call(
+                ledger.record_attempt_start,
+                run_id,
+                task_id,
+                skipped_entry["engine"],
+                skipped_entry["model"],
+                effort=skipped_entry.get("effort"),
+                pid=os.getpid(),
+                cwd=cwd,
+            )
+            if skip_att:
+                _ledger_call(
+                    ledger.record_attempt_finish,
+                    skip_att,
+                    "cooldown_skip",
+                    duration_ms=0,
+                    error_excerpt=f"cooldown {rem}s remaining",
+                )
+
+    winning_attempt_id = None
+    winning_attempt_started = None
+
+    for entry in entries_to_try:
+        if os.environ.get("CREW_EFFORT") and entry["engine"] == "codex":
+            entry = {**entry, "effort": os.environ["CREW_EFFORT"]}
+        label = f"{entry['engine']}/{entry['model']}"
+        check_git = not (parallel_count > 1 and (readonly or role in WRITES_RUNS))
+        before = git_state(cwd, scope_files) if check_git else None
+        event(event="start", engine=entry["engine"], model=entry["model"], **task)
+        att_started = time.time()
+        attempt_id = (
+            _ledger_call(
+                ledger.record_attempt_start,
+                run_id,
+                task_id,
+                entry["engine"],
+                entry["model"],
+                effort=entry.get("effort"),
+                pid=os.getpid(),
+                cwd=cwd,
+            )
+            if ledger is not None
+            else None
+        )
+        timed_out = False
+        try:
+            manifest, error = ENGINES[entry["engine"]](entry, prompt, schema, cwd, dirs, timeout, readonly=readonly)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            manifest, error = None, f"timeout after {timeout}s"
+        except (OSError, ValueError) as exc:  # CLI missing, or unparsable output
+            manifest, error = None, str(exc)
+        if manifest:
+            used = label
+            winning_attempt_id = attempt_id
+            winning_attempt_started = att_started
+            clear_cooldown(label)
+            break
+
+        att_duration_ms = max(0, int(round((time.time() - att_started) * 1000)))
+        raw_error_text = str(error or "")
+        if len(raw_error_text) > MAX_ERROR_SCAN_CHARS:
+            raw_error_text = raw_error_text[-MAX_ERROR_SCAN_CHARS:]
+        sanitized_error_full = run_ledger.sanitize_error_excerpt(
+            raw_error_text, max_len=max(len(raw_error_text) + 128, 4096)
+        )
+        tail = " | ".join(line for line in sanitized_error_full.strip().splitlines()[-3:])
+        try:
+            fail_kind, cd_secs = engine_health.parse_cooldown_policy(raw_error_text, timed_out=timed_out)
+        except ValueError as exc:
+            sys.exit(f"crew: {exc}")
+        if cd_secs > 0:
+            record_cooldown(label, cd_secs, reason=fail_kind, outcome=fail_kind)
+        print(f"crew: {role} {label} failed: {tail[:400]}", file=sys.stderr)
+        event(event="fail", engine=entry["engine"], model=entry["model"], error=tail[:200],
+              cooldown=cd_secs, **task)
+
+        dirty_scope = before is not None and git_state(cwd, scope_files) != before
+        if ledger is not None and attempt_id:
+            _ledger_call(
+                ledger.record_attempt_finish,
+                attempt_id,
+                "scope_dirty" if dirty_scope else fail_kind,
+                duration_ms=att_duration_ms,
+                error_excerpt=tail,
+            )
+
+        if dirty_scope:
+            event(event="end", status="failed", engine_failed=True, seconds=int(time.time() - started), **task)
+            if ledger is not None:
+                _ledger_call(
+                    ledger.record_task_finish,
+                    run_id,
+                    task_id,
+                    "blocked",
+                    summary="files changed before failing; not falling back",
+                    increment_fail=True,
+                )
+                safe_tail_160 = run_ledger.sanitize_error_excerpt(tail, max_len=160)
+                gate_title = _safe_gate_text(f"Dirty scope on {role}/{task_id}", 160, f"Dirty scope: {task_id}")
+                gate_q = _safe_gate_text(
+                    f"Engine {label} failed after modifying files in scope ({safe_tail_160 or 'check git status'}). "
+                    f"Review git diff before retrying.",
+                    360,
+                    "Files changed before engine failure; review git status.",
+                )
+                _ledger_call(
+                    ledger.create_decision_gate,
+                    source="code_diff",
+                    title=gate_title,
+                    question=gate_q,
+                    repo_or_channel=repo_path,
+                    options=["reset_and_retry", "keep_and_continue", "abort"],
+                    run_id=run_id,
+                    task_id=task_id,
+                    artifact_ref=cwd,
+                )
+            return 1, f"crew: {role} manifest=missing (files changed before failing; not falling back, check git status)\n"
+
+    if not manifest:
+        event(event="end", status="failed", engine_failed=True, seconds=int(time.time() - started), **task)
+        if ledger is not None:
+            t_res = _ledger_call(
+                ledger.record_task_finish,
+                run_id,
+                task_id,
+                "failed",
+                summary="all engines failed",
+                increment_fail=True,
+            )
+            if t_res and int(t_res.get("fail_count", 0)) >= 2:
+                gate_title = _safe_gate_text(
+                    f"Repeated failure ({t_res['fail_count']}x): {role}/{task_id}",
+                    160,
+                    f"Repeated failure: {task_id}",
+                )
+                gate_q = _safe_gate_text(
+                    f"Task {task_id} ({role}) failed {t_res['fail_count']} times (all engines failed). "
+                    f"Decide whether to retry, reassign, or abort.",
+                    360,
+                    f"Task {task_id} failed repeatedly; choose next action.",
+                )
+                _ledger_call(
+                    ledger.create_decision_gate,
+                    source="worker_failure",
+                    title=gate_title,
+                    question=gate_q,
+                    repo_or_channel=repo_path,
+                    options=["retry", "reassign", "abort"],
+                    run_id=run_id,
+                    task_id=task_id,
+                    artifact_ref=cwd,
+                )
+        return 1, f"crew: {role} manifest=missing (all engines failed)\n"
+
+    safe_tid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(manifest.get("task_id", "task")))[:64]
+    full = RUNS / "manifests" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{slot}-{role}-{safe_tid}.json"
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    # Compact, single line, empties dropped: the dispatcher pays tokens for every byte printed here.
+    compact = {k: v for k, v in manifest.items() if k != "evidence" and v not in ([], "", False, None)}
+    compact["evidence"] = f"{len(manifest.get('evidence', []))} items in {full}"
+    valid = tools.validate_handoff_manifest(json.dumps(manifest))["valid"]
+    safe_summary = run_ledger.sanitize_error_excerpt(
+        str(manifest.get("summary", "")), max_len=400
+    )
+
+    if ledger is not None:
+        if winning_attempt_id:
+            win_dur_ms = (
+                max(0, int(round((time.time() - winning_attempt_started) * 1000)))
+                if winning_attempt_started is not None
+                else None
+            )
+            _ledger_call(
+                ledger.record_attempt_finish,
+                winning_attempt_id,
+                "ok" if valid else "invalid_manifest",
+                duration_ms=win_dur_ms,
+                error_excerpt=None if valid else f"Manifest failed schema validation for {role}",
+            )
+        m_status = str(manifest.get("status", "completed"))
+        requires_decision = bool(manifest.get("requires_decision", False))
+        if not valid:
+            t_status = "failed"
+            inc_fail = True
+        elif requires_decision:
+            t_status = "needs_you"
+            inc_fail = m_status == "failed"
+        elif m_status == "blocked":
+            t_status = "blocked"
+            inc_fail = False
+        elif m_status == "completed":
+            t_status = "completed"
+            inc_fail = False
+        else:
+            t_status = "failed"
+            inc_fail = True
+
+        t_res = _ledger_call(
+            ledger.record_task_finish,
+            run_id,
+            task_id,
+            t_status,
+            summary=safe_summary,
+            manifest_path=str(full),
+            increment_fail=inc_fail,
+        )
+        if valid and (requires_decision or m_status == "blocked"):
+            gate_title = _safe_gate_text(
+                f"Decision needed: {role}/{task_id}",
+                160,
+                f"Decision needed: {task_id}",
+            )
+            raw_question = str(
+                manifest.get("next_action")
+                or manifest.get("summary")
+                or f"Task {task_id} requires decision"
+            )
+            gate_q = _safe_gate_text(
+                raw_question,
+                360,
+                f"Task {task_id} ({role}) requires owner decision.",
+            )
+            _ledger_call(
+                ledger.create_decision_gate,
+                source="worker_decision",
+                title=gate_title,
+                question=gate_q,
+                repo_or_channel=repo_path,
+                options=["approved", "rejected", "resolved"],
+                run_id=run_id,
+                task_id=task_id,
+                artifact_ref=str(full),
+            )
+        elif t_res and int(t_res.get("fail_count", 0)) >= 2:
+            gate_title = _safe_gate_text(
+                f"Repeated failure ({t_res['fail_count']}x): {role}/{task_id}",
+                160,
+                f"Repeated failure: {task_id}",
+            )
+            raw_summary = str(manifest.get("summary") or f"manifest={'ok' if valid else 'invalid'}")
+            gate_q = _safe_gate_text(
+                f"Task {task_id} ({role}) reached fail_count={t_res['fail_count']}: {raw_summary}",
+                360,
+                f"Task {task_id} failed repeatedly; choose next action.",
+            )
+            _ledger_call(
+                ledger.create_decision_gate,
+                source="worker_failure",
+                title=gate_title,
+                question=gate_q,
+                repo_or_channel=repo_path,
+                options=["retry", "reassign", "abort"],
+                run_id=run_id,
+                task_id=task_id,
+                artifact_ref=str(full),
+            )
+
+    event(event="end", status=str(manifest.get("status", "completed")), engine_failed=False, manifest_valid=valid,
+          engine=used.split("/")[0], model=used.split("/", 1)[1], summary=safe_summary[:200],
+          seconds=int(time.time() - started), **task)
+    return (0 if valid else 1), (json.dumps(compact, ensure_ascii=False, separators=(",", ":")) +
+                                 f"\ncrew: {role} {used} {int(time.time() - started)}s manifest={'ok' if valid else 'invalid'}\n")
+
+
+def _emit_cli_error(prefix, exc, as_json, *, status="error", extra=None, exit_code=2):
+    payload = {"status": status, "error": str(exc)}
+    if extra:
+        payload.update(extra)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(f"{prefix}: {exc}", file=sys.stderr)
+    return exit_code
+
+
+def _validate_cli_db_path(db_path):
+    run_ledger._check_no_symlink_ancestors(db_path)
+    run_ledger._reject_symlink(db_path, "Ledger DB path")
+    run_ledger._reject_symlink(Path(f"{db_path}-wal"), "Ledger WAL sidecar")
+    run_ledger._reject_symlink(Path(f"{db_path}-shm"), "Ledger SHM sidecar")
+
+
+def _cmd_status(argv):
+    parser = argparse.ArgumentParser(prog="crew status")
+    parser.add_argument("--json", dest="as_json", action="store_true")
+    parser.add_argument("--all", dest="include_completed", action="store_true")
+    parser.add_argument("--repo", dest="repo_path", default=None)
+    parser.add_argument("--hours", type=float, default=24.0)
+    parser.add_argument("--limit", type=int, default=20)
+    ns = parser.parse_args(argv)
+
+    try:
+        if not math.isfinite(ns.hours) or ns.hours <= 0:
+            raise ValueError(f"--hours must be a finite number > 0, got {ns.hours!r}")
+        if ns.limit < 1:
+            raise ValueError(f"--limit must be >= 1, got {ns.limit!r}")
+        db_path = _ledger_db_path()
+        _validate_cli_db_path(db_path)
+        if db_path.exists():
+            ledger = run_ledger.RunLedger(db_path)
+            runs_report = ledger.list_runs_status(
+                repo_path=ns.repo_path,
+                include_completed=ns.include_completed,
+                recent_hours=ns.hours,
+                limit=ns.limit,
+            )
+            needs_report = ledger.list_needs_you(status="pending", limit=50)
+        else:
+            runs_report = {
+                "status": "ok",
+                "running": [],
+                "recent_finished": [],
+                "needs_you_count": 0,
+                "runs": [],
+            }
+            needs_report = {
+                "status": "ok",
+                "filter_status": "pending",
+                "filter_source": None,
+                "count": 0,
+                "pending_total": 0,
+                "items": [],
+            }
+
+        health_report = engine_health.get_engine_health(
+            window_hours=ns.hours,
+            db_path=db_path,
+            cooldowns_path=COOLDOWNS,
+            chains_path=COMPANY / "chains.json",
+            chains_local_path=COMPANY / "chains.local.json",
+        )
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        return _emit_cli_error("crew status", exc, ns.as_json, exit_code=2)
+
+    payload = {
+        **runs_report,
+        "needs_you": needs_report["items"],
+        "engine_health": health_report,
+    }
+    if ns.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+
+    lines = [
+        f"Đang chạy ({len(runs_report['running'])}):",
+    ]
+    for r in runs_report["running"]:
+        tc = r.get("task_counts") or {}
+        lines.append(
+            f"  - {r['run_id']} [{r['status']}] repo={r.get('repo_path') or '-'} "
+            f"(running={tc.get('running', 0)}, done={tc.get('completed', 0)}, "
+            f"failed={tc.get('failed', 0)}, gates={r.get('pending_gates_count', 0)})"
+        )
+    if not runs_report["running"]:
+        lines.append("  (none)")
+
+    lines.append(f"\nVừa xong / Lỗi ({len(runs_report['recent_finished'])}):")
+    for r in runs_report["recent_finished"]:
+        tc = r.get("task_counts") or {}
+        lines.append(
+            f"  - {r['run_id']} [{r['status']}] repo={r.get('repo_path') or '-'} "
+            f"(done={tc.get('completed', 0)}, failed={tc.get('failed', 0)})"
+        )
+    if not runs_report["recent_finished"]:
+        lines.append("  (none)")
+
+    lines.append(f"\nCần duyệt (Needs You: {runs_report['needs_you_count']}):")
+    for g in needs_report["items"][:10]:
+        lines.append(f"  - {g['gate_id']} [{g['source']}] {g['title']} — {g['question']}")
+    if not needs_report["items"]:
+        lines.append("  (none)")
+
+    hs = health_report.get("summary") or {}
+    lines.append(
+        f"\nEngine Health ({ns.hours:g}h): healthy={hs.get('healthy', 0)}, "
+        f"degraded={hs.get('degraded', 0)}, cooled={hs.get('cooled_down', 0)}, "
+        f"blocked={hs.get('blocked', 0)} | chains ready={hs.get('chains_ready', 0)}/"
+        f"{hs.get('chains_ready', 0) + hs.get('chains_degraded', 0) + hs.get('chains_exhausted', 0)}"
+    )
+    print("\n".join(lines))
+    return 0
+
+
+def _cmd_needs_you(argv):
+    parser = argparse.ArgumentParser(prog="crew needs-you")
+    parser.add_argument("--json", dest="as_json", action="store_true")
+    parser.add_argument("--source", choices=sorted(run_ledger.VALID_GATE_SOURCES), default=None)
+    parser.add_argument(
+        "--status",
+        choices=sorted(run_ledger.VALID_GATE_STATUSES) + ["all"],
+        default="pending",
+    )
+    parser.add_argument("--limit", type=int, default=50)
+    ns = parser.parse_args(argv)
+
+    try:
+        if ns.limit < 1:
+            raise ValueError(f"--limit must be >= 1, got {ns.limit!r}")
+        db_path = _ledger_db_path()
+        _validate_cli_db_path(db_path)
+        if db_path.exists():
+            report = run_ledger.RunLedger(db_path).list_needs_you(
+                status=ns.status,
+                source=ns.source,
+                limit=ns.limit,
+            )
+        else:
+            report = {
+                "status": "ok",
+                "filter_status": ns.status,
+                "filter_source": ns.source,
+                "count": 0,
+                "pending_total": 0,
+                "items": [],
+            }
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        return _emit_cli_error("crew needs-you", exc, ns.as_json, exit_code=2)
+
+    if ns.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+
+    if not report["items"]:
+        print(f"Needs You ({ns.status}): 0 items.")
+        return 0
+
+    lines = [f"Needs You ({ns.status}: {report['count']} / pending_total={report['pending_total']}):"]
+    for g in report["items"]:
+        opts = ", ".join(str(x) for x in g.get("options", [])) if g.get("options") else "-"
+        age = int(round(float(g.get("age_sec", 0.0))))
+        lines.append(
+            f"  {g['gate_id']} [{g['status']}] ({g['source']}) {g['repo_or_channel'] or '-'}\n"
+            f"    title:    {g['title']}\n"
+            f"    question: {g['question']}\n"
+            f"    options:  {opts} | age={age}s | artifact={g.get('artifact_ref') or '-'}"
+        )
+    print("\n".join(lines))
+    return 0
+
+
+def _cmd_gate(argv):
+    parser = argparse.ArgumentParser(prog="crew gate")
+    sub = parser.add_subparsers(dest="action", required=True)
+    res_p = sub.add_parser("resolve")
+    res_p.add_argument("gate_id")
+    res_p.add_argument("--decision", required=True, choices=sorted(run_ledger.VALID_GATE_RESOLUTIONS))
+    res_p.add_argument("--note", default="")
+    res_p.add_argument("--by", dest="resolved_by", default="owner")
+    res_p.add_argument("--json", dest="as_json", action="store_true")
+    ns = parser.parse_args(argv)
+
+    try:
+        db_path = _ledger_db_path()
+        _validate_cli_db_path(db_path)
+    except (ValueError, OSError) as exc:
+        return _emit_cli_error("crew gate", exc, ns.as_json, extra={"gate_id": ns.gate_id}, exit_code=2)
+
+    if not db_path.exists():
+        return _emit_cli_error(
+            "crew gate",
+            f"Unknown gate_id: {ns.gate_id}",
+            ns.as_json,
+            status="not_found",
+            extra={"gate_id": ns.gate_id},
+            exit_code=1,
+        )
+
+    try:
+        ledger = run_ledger.RunLedger(db_path)
+        result = ledger.resolve_decision_gate(
+            ns.gate_id,
+            ns.decision,
+            resolution=ns.note,
+            resolved_by=ns.resolved_by,
+        )
+    except KeyError as exc:
+        return _emit_cli_error(
+            "crew gate",
+            exc,
+            ns.as_json,
+            status="not_found",
+            extra={"gate_id": ns.gate_id},
+            exit_code=1,
+        )
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        return _emit_cli_error(
+            "crew gate",
+            exc,
+            ns.as_json,
+            extra={"gate_id": ns.gate_id},
+            exit_code=2,
+        )
+
+    if ns.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    elif result.get("conflict"):
+        print(
+            f"crew gate: conflict on {ns.gate_id} — already resolved as "
+            f"{result['existing_decision']!r} by {result.get('existing_resolved_by')!r}",
+            file=sys.stderr,
+        )
+    elif result.get("already_resolved"):
+        print(f"crew gate: {ns.gate_id} already resolved as {result['status']!r} (idempotent)")
+    else:
+        print(f"crew gate: {ns.gate_id} -> {result['status']} by {result['resolved_by']}")
+
+    return 1 if result.get("conflict") else 0
+
+
+def _cmd_health(argv):
+    parser = argparse.ArgumentParser(prog="crew health")
+    parser.add_argument("--json", dest="as_json", action="store_true")
+    parser.add_argument("--hours", type=float, default=24.0)
+    ns = parser.parse_args(argv)
+
+    try:
+        if not math.isfinite(ns.hours) or ns.hours <= 0:
+            raise ValueError(f"--hours must be a finite number > 0, got {ns.hours!r}")
+        db_path = _ledger_db_path()
+        _validate_cli_db_path(db_path)
+        report = engine_health.get_engine_health(
+            window_hours=ns.hours,
+            db_path=db_path,
+            cooldowns_path=COOLDOWNS,
+            chains_path=COMPANY / "chains.json",
+            chains_local_path=COMPANY / "chains.local.json",
+        )
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        return _emit_cli_error("crew health", exc, ns.as_json, exit_code=2)
+
+    if ns.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(engine_health.format_engine_health_text(report))
+    return 0
+
+
+def _memory_root_path():
+    env_runs = os.environ.get("CREW_RUNS_DIR", "").strip()
+    if env_runs:
+        return Path(env_runs).expanduser() / "memory"
+    return RUNS / "memory"
+
+
+def _cmd_memory(argv):
+    parser = argparse.ArgumentParser(prog="crew memory")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    show_p = sub.add_parser("show")
+    show_p.add_argument("--scope", choices=sorted(memory_guard.VALID_MEMORY_SCOPES), default="repo")
+    show_p.add_argument("--repo", dest="repo_path", default=None)
+    show_p.add_argument("--max-lines", dest="max_lines", type=int, default=memory_guard.DEFAULT_MAX_LINES)
+    show_p.add_argument("--raw", action="store_true")
+    show_p.add_argument("--json", dest="as_json", action="store_true")
+
+    check_p = sub.add_parser("check")
+    check_p.add_argument("target", nargs="?", default="-")
+    check_p.add_argument("--scope", choices=sorted(memory_guard.VALID_HYGIENE_SCOPES), default="general")
+    check_p.add_argument("--json", dest="as_json", action="store_true")
+
+    append_p = sub.add_parser("append")
+    append_p.add_argument("--scope", required=True, choices=sorted(memory_guard.VALID_MEMORY_SCOPES))
+    append_p.add_argument("--kind", required=True)
+    append_p.add_argument("--text", required=True)
+    append_p.add_argument("--repo", dest="repo_path", default=None)
+    append_p.add_argument("--date", dest="date_str", default=None)
+    append_p.add_argument("--json", dest="as_json", action="store_true")
+
+    ns = parser.parse_args(argv)
+
+    if ns.action == "show":
+        try:
+            effective_repo = (ns.repo_path or os.getcwd()) if ns.scope == "repo" else None
+            report = memory_guard.load_memory_context(
+                scope=ns.scope,
+                repo_path=effective_repo,
+                memory_root=_memory_root_path(),
+                max_lines=ns.max_lines,
+                wrap_untrusted=not ns.raw,
+            )
+        except (ValueError, OSError) as exc:
+            return _emit_cli_error("crew memory", exc, ns.as_json, exit_code=2)
+
+        if ns.as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        elif report["context"]:
+            print(report["context"])
+        else:
+            print(f"No memory entries found for scope={ns.scope} ({report['memory_dir']}).")
+        return 0
+
+    if ns.action == "check":
+        try:
+            if ns.target == "-":
+                raw = sys.stdin.read(memory_guard.MAX_HYGIENE_FILE_BYTES + 1)
+                if len(raw.encode("utf-8", errors="replace")) > memory_guard.MAX_HYGIENE_FILE_BYTES:
+                    raise ValueError(
+                        f"stdin exceeds maximum hygiene size of {memory_guard.MAX_HYGIENE_FILE_BYTES} bytes"
+                    )
+                res = memory_guard.check_memory_hygiene(raw, scope=ns.scope, is_file=False)
+            else:
+                res = memory_guard.check_memory_hygiene(ns.target, scope=ns.scope, is_file=True)
+        except (ValueError, OSError) as exc:
+            return _emit_cli_error("crew memory", exc, ns.as_json, exit_code=2)
+
+        if ns.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))
+        elif res["status"] == "clean":
+            print(f"crew memory check: clean (scope={ns.scope})")
+        else:
+            print(
+                f"crew memory check: blocked (scope={ns.scope}) violations={', '.join(res['violations'])}",
+                file=sys.stderr,
+            )
+        return 0 if res["status"] == "clean" else 1
+
+    # action == "append"
+    try:
+        effective_repo = (ns.repo_path or os.getcwd()) if ns.scope == "repo" else None
+        res = memory_guard.append_memory_note(
+            scope=ns.scope,
+            kind=ns.kind,
+            entry=ns.text,
+            repo_path=effective_repo,
+            memory_root=_memory_root_path(),
+            date_str=ns.date_str,
+        )
+    except (ValueError, OSError) as exc:
+        return _emit_cli_error("crew memory", exc, ns.as_json, exit_code=2)
+
+    if ns.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))
+    elif res["status"] == "ok":
+        print(f"crew memory append: wrote to {res['path']}")
+    else:
+        print(
+            f"crew memory append: blocked (scope={ns.scope}) violations={', '.join(res['violations'])}",
+            file=sys.stderr,
+        )
+    return 0 if res["status"] == "ok" else 1
+
+
+def run_subcommand(cmd, argv):
+    handlers = {
+        "status": _cmd_status,
+        "needs-you": _cmd_needs_you,
+        "gate": _cmd_gate,
+        "health": _cmd_health,
+        "memory": _cmd_memory,
+    }
+    return handlers[cmd](argv)
+
+
+def main():
+    if os.environ.get("CREW_WORKER"):
+        sys.exit("crew: refusing recursive call from inside a crew worker (CREW_WORKER=1)")
+    args = sys.argv[1:]
+    if args and args[0] in SUBCOMMANDS:
+        sys.exit(run_subcommand(args[0], args[1:]))
+    all_workers, all_chains = workers(), chains()
+    pairs = list(zip(args[::2], args[1::2]))
+    if not args or len(args) % 2 or any(role not in all_workers for role, _ in pairs):
+        usage(all_workers, all_chains)
+    RUNS.mkdir(parents=True, exist_ok=True)
+    codes = []
+    total = len(pairs)
+    # One command for parallel work: dispatchers get a single result, and Codex rules match a plain `crew …` argv.
+    with ThreadPoolExecutor(max_workers=total) as pool:
+        futures = [
+            pool.submit(run_task, role, brief, all_workers, all_chains, total, idx)
+            for idx, (role, brief) in enumerate(pairs)
+        ]
+        for done in as_completed(futures):
+            code, text = done.result()
+            codes.append(code)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+    sys.exit(max(codes))
+
+
+if __name__ == "__main__":
+    main()
