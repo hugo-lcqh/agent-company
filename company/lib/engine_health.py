@@ -30,6 +30,8 @@ DEFAULT_QUOTA_COOLDOWN = "15m"
 DEFAULT_BLOCKED_COOLDOWN = "4h"
 MIN_PARSED_RESET_SEC = 60
 MAX_QUOTA_COOLDOWN_SEC = 4 * 3600
+MAX_ERROR_CLASSIFY_CHARS = 2_000
+MAX_ERROR_CLASSIFY_LINES = 20
 
 COMPANY_DIR_ENV = "CREW_COMPANY_DIR"
 RUNS_DIR_ENV = "CREW_RUNS_DIR"
@@ -107,8 +109,10 @@ def parse_cooldown_policy(
     default_cooldown: str | int | None = None,
     blocked_cooldown: str | int | None = None,
 ) -> tuple[str, int]:
-    """Return `(outcome, cooldown_seconds)` for an engine failure."""
-    outcome = classify_failure(error_text, timed_out=timed_out)
+    """Return `(outcome, cooldown_seconds)` based on the tail of the CLI error."""
+    lines = [line for line in (error_text or "").splitlines() if line.strip()]
+    error_tail = "\n".join(lines[-MAX_ERROR_CLASSIFY_LINES:])[-MAX_ERROR_CLASSIFY_CHARS:]
+    outcome = classify_failure(error_tail, timed_out=timed_out)
     if outcome == "account_blocked":
         raw_blocked = (
             os.environ.get(BLOCKED_COOLDOWN_ENV, DEFAULT_BLOCKED_COOLDOWN)
@@ -127,7 +131,7 @@ def parse_cooldown_policy(
         default_cd = parse_duration_seconds(raw_quota, label=COOLDOWN_ENV)
         if default_cd <= 0:
             return outcome, 0
-        match = RESET_RE.search(error_text or "")
+        match = RESET_RE.search(error_tail)
         if match and any(match.groups()):
             hrs, mins, secs = (int(g or 0) for g in match.groups())
             parsed = hrs * 3600 + mins * 60 + secs

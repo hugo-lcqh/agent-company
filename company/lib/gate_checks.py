@@ -22,10 +22,12 @@ import os
 import re
 import stat
 import subprocess
+from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from . import worktree_ops
+from . import secret_patterns, worktree_ops
 
 DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB
 BINARY_SNIFF_BYTES = 8_192  # 8 KiB
@@ -85,160 +87,6 @@ _SSH_PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_ed25519"})
 
 # --- Linear O(N) ReDoS-safe secret detection patterns ---
 
-_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_-]{1,32})?\]")
-
-_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,65536}?"
-    r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)"
-)
-
-_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "api_key_sk",
-        re.compile(r"\bsk-(?:(?:proj|ant|live|test)-)?(?>[A-Za-z0-9_-]{16,})\b"),
-    ),
-    ("api_key_google", re.compile(r"\bAIza(?>[0-9A-Za-z_-]{30,})\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_(?>[A-Za-z0-9]{20,})\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_(?>[A-Za-z0-9_]{20,})\b")),
-    ("slack_token", re.compile(r"\bxox[baprs]-(?>[A-Za-z0-9-]{10,})\b")),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-)
-
-_BEARER_RE = re.compile(
-    r"(?i)(\bBearer(?>[ \t]{1,4}))(\[REDACTED(?>[^\s\"';,}\r\n]*)|(?>[A-Za-z0-9._~+/=-]{16,}))"
-)
-
-_BASIC_AUTH_RE = re.compile(
-    r"(?i)(\bAuthorization[\"']?(?>[ \t]{0,4}[:=][ \t]{0,4})[\"']?Basic(?>[ \t]{1,4}))"
-    r"(\[REDACTED(?>[^\s\"';,}\r\n]*)|(?>[A-Za-z0-9+/=-]{12,}))"
-)
-
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)"
-    r"("
-    r"[\"']?(?<![A-Z0-9_-])"
-    r"(?:[A-Z0-9_-]{0,64}(?:API[-_]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[-_]?KEY(?:[-_]?ID)?|ACCESS[-_]?KEY(?:[-_]?ID)?)|x-api-key)"
-    r"[\"']?"
-    r"(?>[ \t]{0,4}[:=][ \t]{0,4})"
-    r")"
-    r"(?:"
-    r"\"((?>[^\"\r\n]{6,}))\""
-    r"|'((?>[^'\r\n]{6,}))'"
-    r"|(\[REDACTED(?>[^\s\"';,}\r\n]*)|(?>[^\s\"'`<>},;\])\r\n]{6,}))"
-    r")"
-)
-
-_PLACEHOLDER_EXACT = frozenset(
-    {
-        "changeme",
-        "change_me",
-        "change-me",
-        "your_api_key",
-        "your-api-key",
-        "your_secret",
-        "your-secret",
-        "your_token",
-        "your-token",
-        "your_password",
-        "your-password",
-        "your_key",
-        "your-key",
-        "your_api_key_here",
-        "your-api-key-here",
-        "example",
-        "example_key",
-        "example-key",
-        "example_secret",
-        "example-secret",
-        "example_token",
-        "example-token",
-        "example_password",
-        "example-password",
-        "sample",
-        "placeholder",
-        "dummy",
-        "redacted",
-        "masked",
-        "replace_me",
-        "replace-me",
-        "replaceme",
-        "insert_here",
-        "insert-here",
-        "test_key",
-        "test_secret",
-        "test_token",
-        "test_password",
-        "fake_key",
-        "fake_secret",
-        "fake_token",
-        "fake_password",
-        "none",
-        "null",
-        "true",
-        "false",
-        "undefined",
-        "localhost",
-    }
-)
-
-_PLACEHOLDER_PREFIXES = (
-    "your_",
-    "your-",
-    "example_",
-    "example-",
-    "sample_",
-    "sample-",
-    "placeholder_",
-    "placeholder-",
-    "changeme_",
-    "changeme-",
-    "change_me_",
-    "change-me-",
-    "replace_",
-    "replace-",
-    "insert_",
-    "insert-",
-    "dummy_",
-    "dummy-",
-    "fake_",
-    "fake-",
-)
-
-_CODE_EXPR_PREFIXES = (
-    "os.environ",
-    "os.getenv",
-    "process.env.",
-    "import.meta.env.",
-    "self.",
-    "cls.",
-    "config.",
-    "settings.",
-    "args.",
-    "kwargs.",
-    "env.",
-)
-
-_UNQUOTED_CODE_IDENTIFIERS = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "secret_key",
-        "access_token",
-        "auth_token",
-        "refresh_token",
-        "bearer_token",
-        "private_key",
-        "client_secret",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "credential",
-        "credentials",
-    }
-)
-
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 _SUMMARY_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -286,7 +134,8 @@ def _run_git(
     timeout: float = GIT_CMD_TIMEOUT_SEC,
 ) -> subprocess.CompletedProcess[Any]:
     return subprocess.run(
-        ["git", "-c", "core.quotepath=false", *args],
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+         "-c", "core.quotepath=false", *args],
         cwd=str(cwd),
         env=_git_env(),
         stdin=subprocess.DEVNULL,
@@ -438,86 +287,13 @@ def _sensitive_filename_rule(rel_path: str) -> str | None:
     return None
 
 
-def _extract_secret_assign_value(match: re.Match[str]) -> tuple[str, str]:
-    if match.group(2) is not None:
-        return match.group(2), '"'
-    if match.group(3) is not None:
-        return match.group(3), "'"
-    return match.group(4) or "", ""
-
-
-def _is_placeholder_secret(value: str, quote: str = "") -> bool:
-    """Return True if `value` is clearly a redacted marker, placeholder, or code reference."""
-    val = value.strip()
-    if len(val) < 6:
-        return True
-    if _REDACTED_PLACEHOLDER_RE.fullmatch(val):
-        return True
-    if val.startswith("$"):
-        return True
-    if (val.startswith("<") and val.endswith(">")) or (val.startswith("{{") and val.endswith("}}")):
-        return True
-    if val.startswith("%(") and val.endswith(")s"):
-        return True
-    if len(set(val)) == 1:
-        return True
-
-    low = val.lower()
-    if low in _PLACEHOLDER_EXACT:
-        return True
-    if any(low.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES):
-        return True
-    if ("example" in low or "placeholder" in low or "changeme" in low) and len(low) <= 48:
-        return True
-
-    if quote == "":
-        if "(" in val or ")" in val:
-            return True
-        if any(low.startswith(prefix) for prefix in _CODE_EXPR_PREFIXES):
-            return True
-        if low.rstrip(",") in _UNQUOTED_CODE_IDENTIFIERS:
-            return True
-
-    return False
-
-
 def redact_secrets_in_text(text: str, max_len: int | None = None) -> str:
-    """Redact all recognized secret patterns in `text` so raw values never leak."""
+    """Redact all recognized secret and PII patterns from command output."""
     if not text:
         return ""
-
     cleaned = text.replace("\x00", "")
-    cleaned = _PEM_BLOCK_RE.sub("[REDACTED]", cleaned)
-    cleaned = _PEM_HEADER_RE.sub("[REDACTED]", cleaned)
-
-    for _, pattern in _TOKEN_PATTERNS:
-        cleaned = pattern.sub("[REDACTED]", cleaned)
-
-    def _redact_bearer(match: re.Match[str]) -> str:
-        val = match.group(2)
-        if _is_placeholder_secret(val):
-            return match.group(0)
-        return f"{match.group(1)}[REDACTED]"
-
-    cleaned = _BEARER_RE.sub(_redact_bearer, cleaned)
-
-    def _redact_basic(match: re.Match[str]) -> str:
-        val = match.group(2)
-        if _is_placeholder_secret(val):
-            return match.group(0)
-        return f"{match.group(1)}[REDACTED]"
-
-    cleaned = _BASIC_AUTH_RE.sub(_redact_basic, cleaned)
-
-    def _redact_assign(match: re.Match[str]) -> str:
-        val, quote = _extract_secret_assign_value(match)
-        if _is_placeholder_secret(val, quote):
-            return match.group(0)
-        return f"{match.group(1)}{quote}[REDACTED]{quote}"
-
-    cleaned = _SECRET_ASSIGN_RE.sub(_redact_assign, cleaned)
-    cleaned = cleaned.strip()
-
+    matches = list(secret_patterns.iter_secret_matches(cleaned, code_context=False))
+    cleaned = secret_patterns.redact_matches(cleaned, matches).strip()
     if max_len is not None and max_len > 0 and len(cleaned) > max_len:
         if max_len <= 3:
             return cleaned[:max_len]
@@ -525,73 +301,73 @@ def redact_secrets_in_text(text: str, max_len: int | None = None) -> str:
     return cleaned
 
 
-def _build_safe_preview(line: str, raw_secrets: list[str]) -> str:
-    """Produce a bounded preview with all detected secrets guaranteed redacted."""
-    preview = redact_secrets_in_text(line)
-    # Defense in depth: ensure no captured raw secret substring remains verbatim.
-    for raw in raw_secrets:
-        if raw and raw in preview:
-            preview = preview.replace(raw, "[REDACTED]")
-    if len(preview) > MAX_PREVIEW_LEN:
-        preview = preview[: MAX_PREVIEW_LEN - 3].rstrip() + "..."
-    return preview
+def _scan_added_lines(text: str, first_line: int) -> Iterator[tuple[int, str, str]]:
+    """Scan a contiguous range of additions, including YAML block scalars."""
+    matches = list(secret_patterns.iter_secret_matches(text, code_context=True))
+    if not matches:
+        return
+
+    lines = text.split("\n")
+    offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
+    rules: dict[int, dict[str, None]] = {}
+    redactions: dict[int, list[secret_patterns.SecretMatch]] = {}
+    specific = {(m.start, m.end) for m in matches if m.code.startswith(("api_key_", "github_", "slack_"))
+                or m.code in {"aws_access_key", "bearer_token", "basic_auth", "jwt", "url_credentials"}}
+    for match in matches:
+        start_line = bisect_right(offsets, match.start) - 1
+        end_line = bisect_right(offsets, match.end - 1) - 1
+        if match.code != "secret_assignment" or (match.start, match.end) not in specific:
+            rules.setdefault(start_line, {})[match.code] = None
+        for line in range(start_line, end_line + 1):
+            start = max(0, match.start - offsets[line])
+            end = min(len(lines[line]), match.end - offsets[line])
+            redactions.setdefault(line, []).append(secret_patterns.SecretMatch(start, end, match.code))
+
+    for line, line_rules in sorted(rules.items()):
+        raw_line = lines[line]
+        preview = "[REDACTED]"
+        if len(raw_line) <= MAX_PREVIEW_LEN:
+            preview = secret_patterns.redact_matches(raw_line, redactions[line]).strip()
+            # A value can also appear elsewhere on the line without its identifying context.
+            for match in redactions[line]:
+                value = raw_line[match.start:match.end]
+                if value and value in preview:
+                    preview = "[REDACTED]"
+                    break
+        for rule in line_rules:
+            yield first_line + line, rule, preview
 
 
 def _scan_line_for_secrets(line: str) -> list[tuple[str, str]]:
-    """Scan a single text line for secret patterns; return `[(rule, safe_preview), ...]`."""
-    if not line or not line.strip():
-        return []
+    """Return rule and redacted preview pairs for a snippet."""
+    return [(rule, preview) for _, rule, preview in _scan_added_lines(line, 1)]
 
-    matched_rules: list[str] = []
-    raw_secrets: list[str] = []
-    specific_values: list[str] = []
 
-    def _record(rule: str, raw_val: str) -> None:
-        if rule not in matched_rules:
-            matched_rules.append(rule)
-        if raw_val:
-            raw_secrets.append(raw_val)
+def _read_yaml_secret_context(
+    wt_root: Path, rel: str, max_file_bytes: int
+) -> dict[int, tuple[int, str]]:
+    """Map scalar body lines to their header line and worktree text."""
+    if Path(rel).suffix.lower() not in (".yaml", ".yml") or not worktree_ops.is_safe_relative_path(rel):
+        return {}
+    ok_parents, _ = _validate_intermediate_parents_within(wt_root, rel, wt_root)
+    if not ok_parents:
+        return {}
+    raw, _ = _read_regular_file_bounded(wt_root / rel, max_file_bytes, rel)
+    if not raw or b"\x00" in raw[:BINARY_SNIFF_BYTES]:
+        return {}
 
-    # 1. PEM private key header
-    pem_match = _PEM_HEADER_RE.search(line)
-    if pem_match:
-        _record("private_key", pem_match.group(0))
-        specific_values.append(pem_match.group(0))
-
-    # 2. Provider tokens (sk-, AIza, ghp_, github_pat_, xox*-)
-    for rule_name, pattern in _TOKEN_PATTERNS:
-        for m in pattern.finditer(line):
-            _record(rule_name, m.group(0))
-            specific_values.append(m.group(0))
-
-    # 3. Bearer & Basic auth tokens
-    for m in _BEARER_RE.finditer(line):
-        val = m.group(2)
-        if not _is_placeholder_secret(val):
-            _record("bearer_token", val)
-            specific_values.append(val)
-
-    for m in _BASIC_AUTH_RE.finditer(line):
-        val = m.group(2)
-        if not _is_placeholder_secret(val):
-            _record("basic_auth", val)
-            specific_values.append(val)
-
-    # 4. Generic secret assignment (skip if this exact value already matched a specific rule)
-    for m in _SECRET_ASSIGN_RE.finditer(line):
-        val, quote = _extract_secret_assign_value(m)
-        if not _is_placeholder_secret(val, quote):
-            already_covered = any(val in sv or sv in val for sv in specific_values)
-            if not already_covered:
-                _record("secret_assignment", val)
-            else:
-                raw_secrets.append(val)
-
-    if not matched_rules:
-        return []
-
-    preview = _build_safe_preview(line, raw_secrets)
-    return [(rule, preview) for rule in matched_rules]
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.split("\n")
+    offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
+    context: dict[int, tuple[int, str]] = {}
+    for start, end in secret_patterns.iter_yaml_secret_blocks(text):
+        header = bisect_right(offsets, start)
+        last = bisect_right(offsets, end - 1)
+        for line_no in range(header + 1, last + 1):
+            line = lines[line_no - 1]
+            if line.strip():
+                context[line_no] = (header, line)
+    return context
 
 
 def _parse_porcelain_z(raw_bytes: bytes) -> list[tuple[str, str]]:
@@ -635,6 +411,9 @@ def _parse_unified0_diff(
     old_remaining = 0
     new_remaining = 0
     cur_new_line = 0
+    added: list[str] = []
+    added_start = 0
+    yaml_context: dict[int, tuple[int, str]] | None = None
 
     def _add_skip(rel: str, reason: str) -> None:
         key = (rel, reason)
@@ -655,14 +434,37 @@ def _parse_unified0_diff(
                 }
             )
 
-    for raw_line in diff_text.splitlines():
+    def _flush_added() -> None:
+        nonlocal yaml_context
+        if current_file and added:
+            if yaml_context is None:
+                try:
+                    yaml_context = _read_yaml_secret_context(wt_root, current_file, max_file_bytes)
+                except OSError:
+                    _add_skip(current_file, "yaml_context_unreadable")
+                    yaml_context = {}
+            context_headers = {}
+            for line_no, line in enumerate(added, added_start):
+                # Staged diff lines can differ from the current worktree contents.
+                header, body = yaml_context.get(line_no, (0, ""))
+                if header and line.removesuffix("\r") == body.removesuffix("\r"):
+                    context_headers[line_no] = header
+            for line_no, rule, preview in _scan_added_lines("\n".join(added), added_start):
+                _add_finding(current_file, line_no, rule,
+                             "[REDACTED]" if line_no in context_headers else preview)
+            for line_no, header in context_headers.items():
+                if header < added_start:
+                    _add_finding(current_file, line_no, "secret_assignment", "[REDACTED]")
+            added.clear()
+
+    for raw_line in diff_text.split("\n"):
         if old_remaining > 0 or new_remaining > 0:
             if raw_line.startswith("+") and new_remaining > 0:
                 if current_file and not skip_current_file and not is_symlink_mode:
                     scanned_files.add(current_file)
-                    content = raw_line[1:]
-                    for rule, preview in _scan_line_for_secrets(content):
-                        _add_finding(current_file, cur_new_line, rule, preview)
+                    if not added:
+                        added_start = cur_new_line
+                    added.append(raw_line[1:])
                 cur_new_line += 1
                 new_remaining -= 1
                 continue
@@ -675,8 +477,10 @@ def _parse_unified0_diff(
             old_remaining = 0
             new_remaining = 0
 
+        _flush_added()
         if raw_line.startswith("diff --git "):
             current_file = None
+            yaml_context = None
             skip_current_file = False
             is_symlink_mode = False
             old_remaining = 0
@@ -701,7 +505,8 @@ def _parse_unified0_diff(
             continue
 
         if raw_line.startswith("+++ "):
-            target = raw_line[4:]
+            # Git terminates an unquoted path containing spaces with a tab.
+            target = raw_line[4:].removesuffix("\t")
             if target == "/dev/null":
                 current_file = None
                 skip_current_file = True
@@ -744,6 +549,7 @@ def _parse_unified0_diff(
                 cur_new_line = int(m.group(2))
                 new_remaining = int(m.group(3)) if m.group(3) is not None else 1
             continue
+    _flush_added()
 
 
 def scan_git_diff_secrets(
@@ -938,9 +744,8 @@ def scan_git_diff_secrets(
 
         scanned_files.add(rel)
         text = raw_bytes.decode("utf-8", errors="replace")
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            for rule, preview in _scan_line_for_secrets(line):
-                _add_finding(rel, line_no, rule, preview)
+        for line_no, rule, preview in _scan_added_lines(text, 1):
+            _add_finding(rel, line_no, rule, preview)
 
     return {
         "passed": len(findings) == 0,

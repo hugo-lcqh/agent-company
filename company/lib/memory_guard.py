@@ -4,7 +4,7 @@ Pure Python 3.12+ standard library implementation providing:
 - `quote_untrusted_text`: Dynamic `<<<...>>>` prompt-injection fence (Orca `fenceQuotedText` pattern)
   with optional `$` -> `\\u0024` escaping for Codex skill-trigger safety.
 - `check_memory_hygiene`: Strictly linear O(N), ReDoS-safe PII & secret guard synchronized with
-  `lib.run_ledger.find_pii_or_secret_violations`, with MORETECH public hotline allowlisting and
+  `lib.secret_patterns`, with MORETECH public hotline allowlisting and
   symlink/size-bounded file inspection.
 - Durable Markdown memory store (`MEMORY.md`, `DECISIONS.md`, `notes/<topic>.md`) scoped cleanly
   under `<memory_root>/repos/<slug>/` or `<memory_root>/moretech/` with `0o700` directories,
@@ -27,7 +27,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import run_ledger
+from . import secret_patterns
 
 RUNS_DIR_ENV = "CREW_RUNS_DIR"
 DEFAULT_RUNS_DIR = Path("~/.cache/company-runs")
@@ -41,7 +41,7 @@ MAX_MEMORY_WRITE_BYTES = 2 * 1024 * 1024  # 2 MiB
 VALID_HYGIENE_SCOPES = frozenset({"general", "repo", "moretech"})
 VALID_MEMORY_SCOPES = frozenset({"repo", "moretech"})
 
-MORETECH_PUBLIC_HOTLINES = frozenset({"0395656909", "+84395656909", "84395656909"})
+MORETECH_PUBLIC_HOTLINES = secret_patterns.PUBLIC_MORETECH_HOTLINES | {"+84395656909"}
 
 DEFAULT_SECRET_AUDIT_TARGETS: tuple[str, ...] = (
     "~/.claude/company/postiz.env",
@@ -61,35 +61,6 @@ _TOPIC_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 _DATE_STR_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 _LINE_HAS_DATE_RE = re.compile(r"\A[ \t]*(?:[-*][ \t]+)?\[\d{4}-\d{2}-\d{2}\]")
 _REPO_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-# Supplementary linear PII/secret patterns complementing `run_ledger.find_pii_or_secret_violations`
-_ZALO_UID_EXT_RE = re.compile(
-    r"(?i)\b[A-Za-z0-9_-]{1,32}_(?:uid|zalo_id|customer_id|recipient_id)\b"
-    r"(?>[\"']?[ \t]{0,4}[:=\-#]?[ \t]{0,4}[\"'\(\[]?[ \t]{0,4})"
-    r"(\d{15,20})(?!\d)"
-)
-
-_X_API_KEY_RE = re.compile(
-    r"(?i)\bx-api-key[\"']?(?>[ \t]{0,4}[:=][ \t]{0,4})"
-    r"(?:\"([^\"\r\n]{4,})\"|'([^'\r\n]{4,})'|(\[REDACTED[^\s\"';,}]*|[^\s\"';,}\]]{4,}))"
-)
-
-_JSON_SERVICE_ACCOUNT_RE = re.compile(
-    r"(?i)\"type\"(?>[ \t]{0,4}:[ \t]{0,4})\"service_account\""
-)
-
-_JSON_CREDENTIAL_FIELDS_RE = re.compile(
-    r"(?i)\"(?:private_key_id|client_secret|refresh_token|access_token|id_token|"
-    r"aws_secret_access_key|aws_access_key_id)\""
-    r"(?>[ \t]{0,4}:[ \t]{0,4})\"([^\"\r\n]{6,})\""
-)
-
-_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
-
-_BASIC_AUTH_RE = re.compile(
-    r"(?i)\bAuthorization[\"']?(?>[ \t]{0,4}[:=][ \t]{0,4})[\"']?"
-    r"Basic(?>[ \t]{1,4})(\[REDACTED[^\s\"';,}]*|[A-Za-z0-9+/=]{12,})"
-)
 
 _WRITE_LOCKS_GUARD = threading.Lock()
 _WRITE_LOCKS: dict[str, threading.Lock] = {}
@@ -224,60 +195,6 @@ def _read_regular_file_bounded(
     return data.decode("utf-8", errors="replace")
 
 
-def _extract_group_value(match: re.Match[str], *indices: int) -> str:
-    for idx in indices:
-        val = match.group(idx)
-        if val is not None:
-            return val
-    return ""
-
-
-def _find_memory_hygiene_violations(
-    text: str,
-    *,
-    allowlisted_phones: frozenset[str] | set[str],
-) -> list[str]:
-    violations = list(
-        run_ledger.find_pii_or_secret_violations(
-            text,
-            allowlisted_phones=allowlisted_phones,
-        )
-    )
-
-    def _add(code: str) -> None:
-        if code not in violations:
-            violations.append(code)
-
-    if "zalo_uid" not in violations and _ZALO_UID_EXT_RE.search(text):
-        _add("zalo_uid")
-
-    for match in _X_API_KEY_RE.finditer(text):
-        val = _extract_group_value(match, 1, 2, 3)
-        if val and not run_ledger._is_redacted_placeholder(val):
-            _add("x_api_key")
-            break
-
-    if _JSON_SERVICE_ACCOUNT_RE.search(text):
-        _add("json_credentials")
-    else:
-        for match in _JSON_CREDENTIAL_FIELDS_RE.finditer(text):
-            val = match.group(1) or ""
-            if val and not run_ledger._is_redacted_placeholder(val):
-                _add("json_credentials")
-                break
-
-    if _AWS_KEY_RE.search(text):
-        _add("aws_access_key")
-
-    for match in _BASIC_AUTH_RE.finditer(text):
-        val = match.group(1) or ""
-        if val and not run_ledger._is_redacted_placeholder(val):
-            _add("basic_auth")
-            break
-
-    return violations
-
-
 def check_memory_hygiene(
     content_or_path: str | Path,
     scope: str = "general",
@@ -321,10 +238,10 @@ def check_memory_hygiene(
             raise ValueError("content_or_path must be a string when is_file=False")
         text = content_or_path
 
-    violations = _find_memory_hygiene_violations(
-        text,
-        allowlisted_phones=effective_phones,
+    matches = secret_patterns.iter_secret_matches(
+        text, code_context=False, allowlisted_phones=effective_phones
     )
+    violations = list(dict.fromkeys(match.code for match in matches))
     return {
         "status": "blocked" if violations else "clean",
         "violations": violations,

@@ -60,7 +60,10 @@ class ToolsLedgerMcpTestSuite(unittest.TestCase):
         self.env_patch = {
             "CREW_RUNS_DIR": str(self.runs_dir),
             "CREW_LEDGER_DB": str(self.db_path),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.runs_dir / "trusted_hooks.json"),
         }
+        self.enterContext(mock.patch.dict(os.environ, self.env_patch))
+        os.environ.pop("CREW_WORKER", None)
 
     def tearDown(self) -> None:
         self.tmp_obj.cleanup()
@@ -294,6 +297,28 @@ class ToolsLedgerMcpTestSuite(unittest.TestCase):
             self.assertTrue(by_id["T-ACTIVE"]["active"])
             self.assertFalse(by_id["T-STALE"]["active"])
 
+            stale_path = Path(wt_stale["worktree_path"])
+            (stale_path / "README.md").write_text("# Stale worktree change\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "Update README"], cwd=stale_path, check=True)
+            default_preview = tools.reclaim_task_worktrees(repo_path=str(repo1), max_age_hours=0.0)
+            self.assertEqual(default_preview["candidates"], [])
+            self.assertIn(
+                ("T-STALE", "unmerged_commits"),
+                [(entry["task_id"], entry["reason"]) for entry in default_preview["skipped"]],
+            )
+            opted_in_preview = tools.reclaim_task_worktrees(
+                repo_path=str(repo1), max_age_hours=0.0, include_unmerged=True,
+            )
+            self.assertEqual([entry["task_id"] for entry in opted_in_preview["candidates"]], ["T-STALE"])
+            invalid_opt_in = self._run_cli("reclaim_task_worktrees", {
+                "repo_path": str(repo1),
+                "max_age_hours": 0.0,
+                "include_unmerged": "false",
+            })
+            self.assertEqual(invalid_opt_in.returncode, 1, invalid_opt_in.stderr)
+            self.assertIn("include_unmerged must be a boolean", json.loads(invalid_opt_in.stdout)["error"])
+            subprocess.run(["git", "merge", "--ff-only", "orch/T-STALE"], cwd=repo1, check=True)
+
             # reclaim_task_worktrees(dry_run=False, max_age_hours=0.0) reclaims T-STALE but PROTECTS T-ACTIVE
             reclaimed = tools.reclaim_task_worktrees(
                 repo_path=str(repo1),
@@ -348,8 +373,10 @@ class ToolsLedgerMcpTestSuite(unittest.TestCase):
             "out = {t.name: sorted((t.parameters or {}).get('properties', {}).keys()) for t in registered}\n"
             "print(json.dumps(out))\n"
         )
+        probe_env = {k: v for k, v in os.environ.items() if k not in ("CREW_WORKER", "CREW_MCP_PROFILE")}
         res = subprocess.run(
             [probe_python, "-B", "-c", probe_code],
+            env=probe_env,
             capture_output=True,
             text=True,
             timeout=20,
@@ -360,7 +387,9 @@ class ToolsLedgerMcpTestSuite(unittest.TestCase):
         tool_schemas = json.loads(res.stdout)
         self.assertEqual(len(tool_schemas), 22)
         self.assertEqual(set(tool_schemas.keys()), expected_tools)
+        self.assertEqual(tool_schemas["run_marketing_gate"], ["post_path"])
         self.assertIn("record_gate", tool_schemas["publish_to_postiz"])
+        self.assertIn("include_unmerged", tool_schemas["reclaim_task_worktrees"])
         self.assertNotIn("notify", tool_schemas["create_decision_gate"])
         # Security: none of the 5 Phase 2 MCP tools may expose arbitrary db_path to MCP clients
         for phase2_tool in (

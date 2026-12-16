@@ -54,6 +54,12 @@ class SecretIsolationTestSuite(unittest.TestCase):
         self.tmp = Path(os.path.realpath(self.tmp_obj.name))
         self.runs_dir = self.tmp / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CREW_RUNS_DIR": str(self.runs_dir),
+            "CREW_LEDGER_DB": str(self.runs_dir / "ledger.sqlite"),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.runs_dir / "trusted_hooks.json"),
+        }))
+        os.environ.pop("CREW_WORKER", None)
         self.repo = self.tmp / "demo-repo"
         _init_git_repo(self.repo)
         self.crew = _load_crew_module()
@@ -273,10 +279,13 @@ class SecretIsolationTestSuite(unittest.TestCase):
     # --- 3. Fail-closed CREW_WORKER=1 in company/tools.py (Python API + CLI) ---
 
     def test_worker_env_blocks_all_dispatcher_only_tools_and_never_reads_postiz_env(self) -> None:
-        self.assertEqual(len(tools.WORKER_SAFE_TOOLS), 7)
+        self.assertEqual(len(tools.WORKER_SAFE_TOOLS), 5)
         self.assertEqual(len(tools.DISPATCHER_ONLY_TOOLS), 15)
         self.assertEqual(tools.WORKER_SAFE_TOOLS & tools.DISPATCHER_ONLY_TOOLS, frozenset())
-        self.assertEqual(tools.WORKER_SAFE_TOOLS | tools.DISPATCHER_ONLY_TOOLS, set(tools.CLI_TOOLS))
+        self.assertEqual(tools.WORKER_CLI_ONLY_TOOLS & tools.DISPATCHER_ONLY_TOOLS, frozenset())
+        self.assertEqual(
+            tools.WORKER_SAFE_TOOLS | tools.WORKER_CLI_ONLY_TOOLS | tools.DISPATCHER_ONLY_TOOLS, set(tools.CLI_TOOLS)
+        )
 
         # Place an unreadable decoy postiz.env to ensure it is never opened
         fake_postiz_env = self.tmp / "decoy_postiz.env"
@@ -335,13 +344,21 @@ class SecretIsolationTestSuite(unittest.TestCase):
             self.assertEqual(fenced_ok["status"], "ok")
             self.assertIn("<<<<", fenced_ok["fenced"])
 
-        # CLI check for ALL 15 DISPATCHER_ONLY_TOOLS under CREW_WORKER=1
+        # CLI check for all dispatcher-only tools under CREW_WORKER=1
         for name in sorted(tools.DISPATCHER_ONLY_TOOLS):
             proc = self._run_tools_cli(name, {}, extra_env=worker_env)
             self.assertEqual(proc.returncode, 1, f"CLI {name} should fail for CREW_WORKER=1")
             out = json.loads(proc.stdout)
             self.assertEqual(out["status"], "error")
             self.assertIn("Permission denied for worker (CREW_WORKER=1)", out["error"])
+
+        proc_gate = self._run_tools_cli(
+            "run_engineering_gate",
+            {"test_command": "true", "worktree_path": str(self.repo)},
+            extra_env={**worker_env, "CREW_WORKER": "yes"},
+        )
+        # Gates run inside the worker sandbox via CLI, so a worker may call them.
+        self.assertNotIn("Permission denied", proc_gate.stdout)
 
         # CLI worker-safe tool succeeds under CREW_WORKER=1
         proc_safe = self._run_tools_cli(
@@ -389,7 +406,27 @@ class SecretIsolationTestSuite(unittest.TestCase):
             res_scope = tools.verify_git_scope(["a.py"], worktree_path=str(self.tmp / "nonexistent"))
             self.assertEqual(res_scope["status"], "error")
 
-    # --- 5. MCP Server profile isolation (dispatcher=22, worker=7, CREW_WORKER=1 forces worker) ---
+    def test_git_checks_ignore_repository_fsmonitor(self) -> None:
+        marker = self.repo / "monitor-ran"
+        hook = self.tmp / "monitor"
+        hook.write_text("#!/bin/sh\n: > monitor-ran\n", encoding="utf-8")
+        hook.chmod(0o700)
+        subprocess.run(["git", "config", "core.fsmonitor", str(hook)], cwd=self.repo, check=True)
+        (self.repo / "README.md").write_text("# Updated\n", encoding="utf-8")
+
+        scope = tools.verify_git_scope(["README.md"], worktree_path=str(self.repo))
+        self.assertFalse(marker.exists(), "verify_git_scope ran the fsmonitor hook")
+        self.assertEqual(scope["status"], "verified", scope)
+        scan = tools._gate_checks.scan_git_diff_secrets(str(self.repo))
+        self.assertFalse(marker.exists(), "scan_git_diff_secrets ran the fsmonitor hook")
+        self.assertTrue(scan["passed"], scan)
+
+    def test_readme_documents_run_scoped_planner_write_directory(self) -> None:
+        readme = (REPO_DIR / "README.md").read_text(encoding="utf-8")
+        sandbox = next(line for line in readme.splitlines() if line.startswith("- **Sandbox CLI:**"))
+        self.assertIn("~/.cache/company-runs/<slug>/", sandbox)
+
+    # --- 5. MCP Server profile isolation (dispatcher=22, worker=5) ---
 
     def test_mcp_server_profile_isolation_and_schemas(self) -> None:
         venv_python = Path("~/.claude/company/.venv/bin/python").expanduser()
@@ -401,12 +438,15 @@ class SecretIsolationTestSuite(unittest.TestCase):
             "import mcp_server\n"
             "d_tools = mcp_server.build_server('dispatcher')._tool_manager.list_tools()\n"
             "w_tools = mcp_server.build_server('worker')._tool_manager.list_tools()\n"
-            "os.environ['CREW_WORKER'] = '1'\n"
+            "os.environ['CREW_WORKER'] = 'true'\n"
             "forced_tools = mcp_server.build_server('dispatcher')._tool_manager.list_tools()\n"
+            "os.environ['CREW_WORKER'] = '0'\n"
+            "unforced_tools = mcp_server.build_server('dispatcher')._tool_manager.list_tools()\n"
             "out = {\n"
             "  'dispatcher': {t.name: sorted((t.parameters or {}).get('properties', {}).keys()) for t in d_tools},\n"
             "  'worker': {t.name: sorted((t.parameters or {}).get('properties', {}).keys()) for t in w_tools},\n"
             "  'forced_worker': sorted(t.name for t in forced_tools),\n"
+            "  'unforced_dispatcher': sorted(t.name for t in unforced_tools),\n"
             "}\n"
             "print(json.dumps(out))\n"
         )
@@ -429,18 +469,20 @@ class SecretIsolationTestSuite(unittest.TestCase):
         self.assertEqual(len(dispatcher_schemas), 22)
         self.assertEqual(set(dispatcher_schemas.keys()), set(tools.CLI_TOOLS))
 
-        self.assertEqual(len(worker_schemas), 7)
+        self.assertEqual(len(worker_schemas), 5)
         self.assertEqual(set(worker_schemas.keys()), tools.WORKER_SAFE_TOOLS)
         self.assertEqual(set(worker_schemas.keys()) & tools.DISPATCHER_ONLY_TOOLS, set())
 
-        # CREW_WORKER=1 forces even build_server('dispatcher') down to the 7 worker-safe tools
+        # CREW_WORKER=true forces the worker profile, and CREW_WORKER=0 allows the dispatcher profile.
         self.assertEqual(set(data["forced_worker"]), tools.WORKER_SAFE_TOOLS)
+        self.assertEqual(set(data["unforced_dispatcher"]), set(tools.CLI_TOOLS))
 
         # Security schema checks on MCP wrappers
         self.assertNotIn("is_file", worker_schemas["check_memory_hygiene"])
         self.assertNotIn("is_file", dispatcher_schemas["check_memory_hygiene"])
         self.assertEqual(dispatcher_schemas["audit_secret_hygiene"], [])
-        self.assertNotIn("allow_repo_gate_commands", worker_schemas["run_engineering_gate"])
+        self.assertNotIn("run_engineering_gate", worker_schemas)
+        self.assertIn("allow_repo_gate_commands", dispatcher_schemas["run_engineering_gate"])
         self.assertNotIn("include_ledger_repos", worker_schemas["list_task_worktrees"])
         self.assertNotIn("scan_roots", worker_schemas["list_task_worktrees"])
 
@@ -466,7 +508,8 @@ class SecretIsolationTestSuite(unittest.TestCase):
 
     def test_run_engineering_gate_secret_scan_and_write_log_to_runs(self) -> None:
         # 1) Clean repo with write_log_to_runs=True passes and leaves git worktree spotless
-        with mock.patch.dict(os.environ, {"CREW_RUNS_DIR": str(self.runs_dir)}, clear=False):
+        dispatcher_env = {"CREW_RUNS_DIR": str(self.runs_dir), "CREW_WORKER": "0"}
+        with mock.patch.dict(os.environ, dispatcher_env, clear=False):
             clean_res = tools.run_engineering_gate(
                 test_command=f"{sys.executable} -c \"print('ok')\"",
                 worktree_path=str(self.repo),
@@ -510,7 +553,7 @@ class SecretIsolationTestSuite(unittest.TestCase):
         # 2) Secret leak in git diff fails gate and marks security_passed=False even when tests pass
         leaked_file = self.repo / "config.py"
         leaked_file.write_text("TOKEN = 'sk-proj-abcdefghijklmnopqrstuvwxyz123456'\n", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"CREW_RUNS_DIR": str(self.runs_dir)}, clear=False):
+        with mock.patch.dict(os.environ, dispatcher_env, clear=False):
             leak_res = tools.run_engineering_gate(
                 test_command=f"{sys.executable} -c \"print('unit tests ok')\"",
                 worktree_path=str(self.repo),
@@ -525,7 +568,7 @@ class SecretIsolationTestSuite(unittest.TestCase):
         # Raw secret must not leak into log_preview
         self.assertNotIn("sk-proj-abcdefghijklmnopqrstuvwxyz123456", leak_res["log_preview"])
 
-    def test_engineering_and_marketing_gate_env_scrub_log_redaction_and_worker_locks(self) -> None:
+    def test_engineering_and_marketing_gate_env_scrub_and_log_redaction(self) -> None:
         # 1) Configure an untrusted ratchet lint_command that would create a marker file if executed
         marker = self.tmp / "untrusted_lint_ran.marker"
         (self.repo / ".ratchet.json").write_text('{"lint": 0}\n', encoding="utf-8")
@@ -549,33 +592,37 @@ class SecretIsolationTestSuite(unittest.TestCase):
         # Subprocess test_command checks env scrubbing and intentionally prints a >256-char Bearer token
         tail_marker = "SECRET_LOG_TAIL_SHOULD_BE_REDACTED_999"
         long_bearer = "eyJhbGciOiJIUzI1NiJ9." + ("Z" * 300) + "." + tail_marker
+        prefix_value = "your_synthetic_log_value"
+        code_like_value = "process.env.SYNTHETIC_LOG_VALUE"
         probe_script = (
             "import json, os; "
             "leaked = [k for k in ('POSTIZ_API_KEY','OPENAI_API_KEY','SSH_AUTH_SOCK','ZALO_TOKEN') if k in os.environ]; "
             f"print('Bearer {long_bearer}'); "
+            f"print('CLIENT_SECRET={prefix_value}'); print('PASSWORD={code_like_value}'); "
             "print('ENV_LEAKED=' + json.dumps(leaked)); "
             "raise SystemExit(1 if leaked else 0)"
         )
         sensitive_env = {
             "CREW_RUNS_DIR": str(self.runs_dir),
-            "CREW_WORKER": "1",
+            "CREW_WORKER": "0",
             "POSTIZ_API_KEY": "live-postiz-secret",
             "OPENAI_API_KEY": "sk-proj-live-openai-key",
             "SSH_AUTH_SOCK": "/tmp/fake-ssh.sock",
             "ZALO_TOKEN": "live-zalo-token",
         }
+        probe_file = self.tmp / "gate-probe.py"
+        probe_file.write_text(probe_script, encoding="utf-8")
         with mock.patch.dict(os.environ, sensitive_env, clear=False):
             res = tools.run_engineering_gate(
-                test_command=f'{sys.executable} -c "{probe_script}"',
+                test_command=f'"{sys.executable}" "{probe_file}"',
                 worktree_path=str(self.repo),
                 run_static_gates=True,
                 write_log_to_runs=True,
-                allow_repo_gate_commands=True,  # MUST be forced False under CREW_WORKER=1
             )
 
         self.assertEqual(res["status"], "passed", res)
         self.assertTrue(res["tests_passed"])
-        # Untrusted lint command MUST NOT have executed despite allow_repo_gate_commands=True
+        # Untrusted lint commands are skipped by default.
         self.assertFalse(marker.exists())
         self.assertEqual(res["static_gates"]["ratchets"][0]["status"], "skipped_untrusted")
 
@@ -585,6 +632,11 @@ class SecretIsolationTestSuite(unittest.TestCase):
         written_log = Path(res["log_path"]).read_text(encoding="utf-8")
         self.assertNotIn(tail_marker, written_log)
         self.assertIn("[REDACTED]", written_log)
+        for log in (res["log_preview"], written_log):
+            self.assertIn("CLIENT_SECRET=[REDACTED]", log)
+            self.assertIn("PASSWORD=[REDACTED]", log)
+            self.assertNotIn(prefix_value, log)
+            self.assertNotIn(code_like_value, log)
 
         # 2) run_marketing_gate also scrubs env when invoking checks/check_posts.py
         mkt_dir = self.tmp / "mkt"
@@ -594,8 +646,9 @@ class SecretIsolationTestSuite(unittest.TestCase):
             "import os, sys\n"
             "bad = [k for k in ('POSTIZ_API_KEY', 'OPENAI_API_KEY', 'SSH_AUTH_SOCK', 'ZALO_TOKEN') if k in os.environ]\n"
             "if bad:\n"
-            "    print('LEAKED:' + ','.join(bad), file=sys.stderr)\n"
-            "    sys.exit(1)\n",
+            "    sys.exit('LEAKED:' + ','.join(bad))\n"
+            "if '--reject--' in open(sys.argv[1], encoding='utf-8').read():\n"
+            "    sys.exit('CLIENT_SECRET=fake_synthetic_post_value')\n",
             encoding="utf-8",
         )
         post_file = mkt_dir / "posts" / "valid-post.md"
@@ -607,8 +660,13 @@ class SecretIsolationTestSuite(unittest.TestCase):
         )
         with mock.patch.dict(os.environ, sensitive_env, clear=False):
             mkt_res = tools.run_marketing_gate(str(post_file))
+            with post_file.open("a", encoding="utf-8") as post:
+                post.write("--reject--\n")
+            mkt_failed = tools.run_marketing_gate(str(post_file))
         self.assertEqual(mkt_res["status"], "passed", mkt_res)
         self.assertTrue(mkt_res["external_check_passed"])
+        self.assertFalse(mkt_failed["external_check_passed"])
+        self.assertEqual(mkt_failed["issues"], ["checks/check_posts.py failed: CLIENT_SECRET=[REDACTED]"])
 
     def test_list_task_worktrees_worker_isolation_blocks_ledger_and_scan_roots(self) -> None:
         other_repo = self.tmp / "other-repo"

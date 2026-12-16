@@ -7,6 +7,7 @@ Run with either:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
@@ -25,14 +26,14 @@ if str(COMPANY_DIR) not in sys.path:
 from lib import worktree_ops  # noqa: E402
 
 
-def _init_git_repo(repo: Path) -> None:
+def _init_git_repo(repo: Path, *, commit_env: dict[str, str] | None = None) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
     (repo / "README.md").write_text("# Test Repo\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=commit_env, check=True)
 
 
 class WorktreeOpsTestSuite(unittest.TestCase):
@@ -41,6 +42,13 @@ class WorktreeOpsTestSuite(unittest.TestCase):
         self.tmp = Path(os.path.realpath(self.tmp_obj.name))
         self.repo = self.tmp / "repo"
         self.trust_store = self.tmp / "state" / "trusted_hooks.json"
+        env_guard = mock.patch.dict(os.environ, {
+            "CREW_RUNS_DIR": str(self.tmp / "state"),
+            "CREW_LEDGER_DB": str(self.tmp / "state" / "ledger.sqlite"),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.trust_store),
+        })
+        env_guard.start()
+        self.addCleanup(env_guard.stop)
         worktree_ops.clear_apfs_cache()
 
     def tearDown(self) -> None:
@@ -502,13 +510,14 @@ class WorktreeOpsTestSuite(unittest.TestCase):
         self.assertEqual(c1["archive_status"], "skipped")
         self.assertFalse(marker.exists())
 
-        # Opt-in run_archive=True executes with scrubbed env
+        # An approved archive hook executes with scrubbed env.
         worktree_ops.create_worktree("T-ARCH-2", repo_path=str(self.repo), trust_store_path=self.trust_store)
         with mock.patch.dict(os.environ, {"POSTIZ_API_KEY": "leaked_key"}):
             c2 = worktree_ops.cleanup_worktree(
                 "T-ARCH-2",
                 repo_path=str(self.repo),
                 run_archive=True,
+                trust_archive=True,
                 trust_store_path=self.trust_store,
             )
         self.assertEqual(c2["archive_status"], "ok", c2)
@@ -542,7 +551,7 @@ class WorktreeOpsTestSuite(unittest.TestCase):
         self.assertEqual(measured, single_bytes)
 
     def test_list_and_reclaim_worktrees_orphan_dirty_active_and_dry_run(self) -> None:
-        _init_git_repo(self.repo)
+        _init_git_repo(self.repo, commit_env={**os.environ, "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"})
 
         r_clean = worktree_ops.create_worktree("T-CLEAN", repo_path=str(self.repo), trust_store_path=self.trust_store)
         r_dirty = worktree_ops.create_worktree("T-DIRTY", repo_path=str(self.repo), trust_store_path=self.trust_store)
@@ -621,6 +630,65 @@ class WorktreeOpsTestSuite(unittest.TestCase):
         self.assertFalse(wt_dirty.exists())
         self.assertTrue(wt_active.exists())
         self.assertTrue((self.repo / "README.md").exists())
+
+    def test_reclaim_holds_repo_lock_while_listing_and_deleting(self) -> None:
+        _init_git_repo(self.repo)
+        result = worktree_ops.create_worktree("T-LOCKED", repo_path=str(self.repo))
+        worktree = Path(result["worktree_path"])
+        lock_path = worktree.parent / ".reclaim.lock"
+        list_worktrees = worktree_ops.list_task_worktrees
+        reclaim_entry = worktree_ops._reclaim_single_worktree_entry
+
+        def assert_locked(operation, *args, **kwargs):
+            with lock_path.open("rb") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return operation(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                worktree_ops, "list_task_worktrees",
+                side_effect=lambda **kwargs: assert_locked(list_worktrees, **kwargs),
+            ),
+            mock.patch.object(
+                worktree_ops, "_reclaim_single_worktree_entry",
+                side_effect=lambda *args, **kwargs: assert_locked(reclaim_entry, *args, **kwargs),
+            ),
+        ):
+            result = worktree_ops.reclaim_task_worktrees(repo_path=str(self.repo), max_age_hours=0, dry_run=False)
+        self.assertEqual([entry["task_id"] for entry in result["reclaimed"]], ["T-LOCKED"], result)
+        with lock_path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_reclaim_refuses_symlink_lock_file(self) -> None:
+        _init_git_repo(self.repo)
+        result = worktree_ops.create_worktree("T-LOCK-SYMLINK", repo_path=str(self.repo))
+        worktree = Path(result["worktree_path"])
+        target = self.tmp / "unrelated"
+        target.touch()
+        (worktree.parent / ".reclaim.lock").symlink_to(target)
+
+        result = worktree_ops.reclaim_task_worktrees(repo_path=str(self.repo), max_age_hours=0, dry_run=False)
+        self.assertEqual(result["status"], "error", result)
+        self.assertTrue(worktree.is_dir())
+
+    def test_run_git_disables_worktree_monitor_and_untracked_cache(self) -> None:
+        _init_git_repo(self.repo)
+        marker = self.repo / "monitor.touch"
+        monitor = self.tmp / "fsmonitor"
+        monitor.write_text('#!/bin/sh\ntouch monitor.touch\n', encoding="utf-8")
+        monitor.chmod(0o700)
+        subprocess.run(["git", "config", "core.fsmonitor", str(monitor)], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "core.untrackedCache", "true"], cwd=self.repo, check=True)
+        subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, check=True, capture_output=True)
+        self.assertTrue(marker.is_file(), "The configured monitor should run without the overrides")
+        marker.unlink()
+
+        result = worktree_ops._run_git(["status", "--porcelain"], self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists())
+        result = worktree_ops._run_git(["config", "--get", "core.untrackedCache"], self.repo)
+        self.assertEqual(result.stdout.strip(), "false")
 
     def test_reuse_and_invalid_inputs_and_bad_config_cleanup(self) -> None:
         # Empty task_id

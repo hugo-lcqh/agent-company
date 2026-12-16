@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager, redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -26,17 +28,24 @@ sys.path.insert(0, str(COMPANY_DIR))
 import tools  # noqa: E402
 
 
-def load_crew_module(company_dir: Path, runs_dir: Path):
-    env_patch = {
-        "CREW_COMPANY_DIR": str(company_dir),
+def run_state_env(runs_dir: Path):
+    return {
         "CREW_RUNS_DIR": str(runs_dir),
+        "CREW_LEDGER_DB": str(runs_dir / "ledger.sqlite"),
+        "CREW_TRUSTED_HOOKS_PATH": str(runs_dir / "trusted_hooks.json"),
     }
+
+
+@contextmanager
+def load_crew_module(company_dir: Path, runs_dir: Path):
+    env_patch = {"CREW_COMPANY_DIR": str(company_dir), **run_state_env(runs_dir)}
     with mock.patch.dict(os.environ, env_patch):
+        os.environ.pop("CREW_WORKER", None)
         loader = importlib.machinery.SourceFileLoader("crew_mod", str(REPO_DIR / "bin" / "crew"))
         spec = importlib.util.spec_from_loader("crew_mod", loader)
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
-        return module
+        yield module
 
 
 class CrewAndCompanyTestSuite(unittest.TestCase):
@@ -45,7 +54,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.tmp = Path(self.tmp_obj.name)
         self.runs = self.tmp / "runs"
         self.runs.mkdir(parents=True, exist_ok=True)
-        self.crew = load_crew_module(COMPANY_DIR, self.runs)
+        self.crew = self.enterContext(load_crew_module(COMPANY_DIR, self.runs))
 
     def tearDown(self):
         self.tmp_obj.cleanup()
@@ -91,11 +100,11 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             json.dumps({"coder": {"prompt": "Custom coder prompt"}}),
             encoding="utf-8",
         )
-        local_crew = load_crew_module(fake_co, self.runs)
-        w_eff = local_crew.workers()
-        c_eff = local_crew.chains()
-        self.assertEqual(w_eff["coder"]["prompt"], "Custom coder prompt")
-        entries, label = local_crew.chain_for_role("coder", w_eff["coder"], c_eff)
+        with load_crew_module(fake_co, self.runs) as local_crew:
+            w_eff = local_crew.workers()
+            c_eff = local_crew.chains()
+            self.assertEqual(w_eff["coder"]["prompt"], "Custom coder prompt")
+            entries, label = local_crew.chain_for_role("coder", w_eff["coder"], c_eff)
         self.assertEqual(label, "*coder")
         self.assertEqual(entries, [{"engine": "agy", "model": "gemini-4-neon-xhigh"}])
 
@@ -231,6 +240,51 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("CREW_WORKER=1", res.stderr)
+
+    def test_planner_write_directory_is_scoped_to_a_valid_run_slug(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.runs / "linked").symlink_to(outside, target_is_directory=True)
+        (self.runs / "inside-link").symlink_to(self.runs / "myrun", target_is_directory=True)
+        (self.runs / "logs").symlink_to(self.runs / "log-target", target_is_directory=True)
+        (self.runs / "Ledger.sqlite-WAL").symlink_to(self.runs / "wal-target", target_is_directory=True)
+        workers = self.crew.workers()
+        chains = self.crew.chains()
+        cases = [
+            ("architect", "Spec: /tmp/company-runs/myrun/spec.md", "myrun"),
+            ("strategist", f"Spec ghi vào {self.runs}/strategy/spec.md", "strategy"),
+            ("architect", "Draft a plan", "fallback-run"),
+            ("architect", "Use /tmp/company-runs/first/spec.md then /tmp/company-runs/second/spec.md", "first"),
+            ("architect", "Use /tmp/company-runs/../spec.md then /tmp/company-runs/second/spec.md", None),
+        ]
+        cases.extend(
+            ("architect", f"Use /tmp/company-runs/{slug}/spec.md", None)
+            for slug in ("memory", "MEMORY", "Manifests", "logs", "Ledger.sqlite", "ledger.sqlite-wal",
+                         "trusted_hooks.json", "cooldowns.json", "events.jsonl", "log-target", "wal-target",
+                         "..", "linked", "inside-link", "has space", "x" * 81)
+        )
+
+        for role, brief, slug in cases:
+            with self.subTest(brief=brief):
+                engine = mock.Mock(return_value=(None, "worker stopped"))
+                stderr = StringIO()
+                with (
+                    mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine),
+                    mock.patch.dict(os.environ, CREW_RUN_ID="fallback-run"),
+                    redirect_stderr(stderr),
+                ):
+                    self.crew.run_task(role, brief, workers, chains, parallel_count=2)
+                dirs = engine.call_args.args[4]
+                if slug is None:
+                    self.assertEqual(dirs, [])
+                    self.assertIn("warning", stderr.getvalue())
+                else:
+                    allowed = self.runs / slug
+                    self.assertEqual(dirs, [str(allowed)])
+                    self.assertEqual(allowed.stat().st_mode & 0o777, 0o700)
+                    self.assertIn(f"dưới {allowed},", engine.call_args.args[1])
+                    for owned in ("trusted_hooks.json", "ledger.sqlite"):
+                        self.assertFalse((self.runs / owned).is_relative_to(allowed))
 
     def test_marketing_gate_and_installer_without_claude(self):
         bad_post = self.tmp / "Bad_Slug.md"
@@ -813,8 +867,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         base_env = {
             **os.environ,
             "CREW_COMPANY_DIR": str(COMPANY_DIR),
-            "CREW_RUNS_DIR": str(runs_dir),
-            "CREW_LEDGER_DB": str(db_path),
+            **run_state_env(runs_dir),
         }
         base_env.pop("CREW_WORKER", None)
 
@@ -962,7 +1015,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         cli_env = {
             **os.environ,
             "CREW_COMPANY_DIR": str(COMPANY_DIR),
-            "CREW_RUNS_DIR": str(mem_runs),
+            **run_state_env(mem_runs),
         }
         cli_env.pop("CREW_WORKER", None)
 

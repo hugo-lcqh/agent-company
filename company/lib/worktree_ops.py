@@ -26,6 +26,8 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,7 @@ CP_DIR_TIMEOUT_SEC = 120.0
 DEFAULT_HOOK_TIMEOUT_SEC = 300.0
 
 WORKTREES_DIRNAME = ".orch-worktrees"
+RECLAIM_LOCK_FILENAME = ".reclaim.lock"
 CONFIG_FILENAME = ".agent-company.json"
 INCLUDE_FILENAME = ".worktreeinclude"
 TRUST_STORE_ENV = "CREW_TRUSTED_HOOKS_PATH"
@@ -196,7 +199,10 @@ def _run_git(
     else:
         kwargs["stdin"] = subprocess.DEVNULL
         kwargs["text"] = text
-    return subprocess.run(["git", *args], **kwargs)
+    return subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", *args],
+        **kwargs,
+    )
 
 
 def _read_regular_file_bounded(path: Path, max_bytes: int, label: str) -> tuple[bytes | None, str | None]:
@@ -1482,6 +1488,29 @@ def run_hook_script(
         }
 
 
+def _worktree_trust_mismatch(repo_root: Path, worktree_dir: Path) -> str | None:
+    """Return why the checkout cannot run a trusted hook, or None if it can."""
+    if not _has_existing_gitdir(worktree_dir):
+        return "could not verify worktree HEAD"
+
+    try:
+        head = _run_git(["rev-parse", "--verify", "HEAD"], worktree_dir)
+        if head.returncode != 0:
+            return "could not verify worktree HEAD"
+        ancestry = _run_git(["merge-base", "--is-ancestor", head.stdout.strip(), "HEAD"], repo_root)
+        if ancestry.returncode == 1:
+            return "worktree HEAD is not an ancestor of primary HEAD"
+        if ancestry.returncode != 0:
+            return "could not verify worktree HEAD ancestry"
+
+        # ponytail: Submodules and clean filters remain a trust risk.
+        if _worktree_has_changes(worktree_dir, untracked_files="normal"):
+            return "worktree has tracked changes or untracked files"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"could not verify worktree trust: {exc}"
+    return None
+
+
 def _evaluate_and_run_setup_hook(
     *,
     repo_root: Path,
@@ -1523,6 +1552,7 @@ def _evaluate_and_run_setup_hook(
     if setup_policy == "if_trusted":
         primary_differs = (primary_setup or "").strip() != effective_setup.strip()
         if primary_differs:
+            warnings.append("Setup hook in worktree differs from primary checkout; skipping (trust mismatch).")
             return {
                 "setup_status": "skipped_trust_mismatch",
                 "setup_sha256": digest,
@@ -1539,6 +1569,13 @@ def _evaluate_and_run_setup_hook(
             )
             return {
                 "setup_status": status,
+                "setup_sha256": digest,
+                "setup_preview": preview,
+            }
+        if mismatch := _worktree_trust_mismatch(repo_root, worktree_dir):
+            warnings.append(f"Skipping trusted setup hook: {mismatch}.")
+            return {
+                "setup_status": "skipped_trust_mismatch",
                 "setup_sha256": digest,
                 "setup_preview": preview,
             }
@@ -1584,7 +1621,7 @@ def _evaluate_and_run_archive_hook(
     primary_archive: str | None,
     run_archive: bool,
     trust_archive: bool,
-    require_trusted_archive: bool = False,
+    require_trusted_archive: bool,
     trust_store_path: str | Path | None,
     hook_timeout: float,
     warnings: list[str],
@@ -1628,6 +1665,14 @@ def _evaluate_and_run_archive_hook(
                 "archive_sha256": digest,
                 "archive_preview": preview,
             }
+
+    if mismatch := _worktree_trust_mismatch(repo_root, worktree_dir):
+        warnings.append(f"Skipping archive hook: {mismatch}.")
+        return {
+            "archive_status": "skipped_trust_mismatch",
+            "archive_sha256": digest,
+            "archive_preview": preview,
+        }
 
     if trust_archive:
         trust_hook(repo_root, "archive", effective_archive, trust_store_path=trust_store_path)
@@ -1811,7 +1856,7 @@ def cleanup_worktree(
     force: bool = True,
     *,
     trust_archive: bool = False,
-    require_trusted_archive: bool = False,
+    require_trusted_archive: bool = True,
     trust_store_path: str | Path | None = None,
     hook_timeout: float = DEFAULT_HOOK_TIMEOUT_SEC,
 ) -> dict[str, Any]:
@@ -2135,35 +2180,33 @@ def _is_worktree_dirty(worktree_dir: Path) -> bool:
     if not _has_existing_gitdir(worktree_dir):
         return False
     try:
-        res = _run_git(["status", "--porcelain", "-z", "--untracked-files=all"], worktree_dir, text=False)
+        return _worktree_has_changes(worktree_dir, untracked_files="all")
     except (OSError, subprocess.SubprocessError):
         return True
-    if res.returncode != 0:
+
+
+def _worktree_has_changes(worktree_dir: Path, *, untracked_files: str) -> bool:
+    res = _run_git(
+        ["status", "--porcelain", "-z", f"--untracked-files={untracked_files}"],
+        worktree_dir,
+        text=False,
+    )
+    res.check_returncode()
+    entries = res.stdout.split(b"\0")[:-1]
+    if any(not entry.startswith(b"?? ") for entry in entries):
         return True
-    if not res.stdout:
+    if not entries:
         return False
 
-    tokens = [tok for tok in res.stdout.split(b"\0") if tok]
-    if not tokens:
-        return False
-
-    valid_shared_symlinks: set[str] | None = None
-    idx = 0
-    while idx < len(tokens):
-        entry = tokens[idx]
-        idx += 1
-        if len(entry) < 4:
-            return True
-        xy = entry[:2].decode("ascii", errors="replace")
-        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-            idx += 1  # Skip original path token for rename/copy
-            return True
-        if xy != "??":
-            return True
-        rel = normalize_relative_path(entry[3:].decode("utf-8", errors="replace"))
-        if valid_shared_symlinks is None:
-            valid_shared_symlinks = get_valid_shared_directory_symlinks(worktree_dir)
-        if rel not in valid_shared_symlinks:
+    shared_symlinks = get_valid_shared_directory_symlinks(worktree_dir)
+    for entry in entries:
+        path = os.fsdecode(entry[3:])
+        # Git can summarize an untracked parent directory that contains a shared symlink.
+        if untracked_files == "normal" and path.endswith("/") and any(
+            shared.startswith(path) for shared in shared_symlinks
+        ):
+            return _worktree_has_changes(worktree_dir, untracked_files="all")
+        if path not in shared_symlinks:
             return True
     return False
 
@@ -2207,6 +2250,72 @@ def _discover_repos(
     return repos
 
 
+def _count_unmerged_commits(
+    repo_root: Path,
+    worktree_dir: Path,
+    branch: str | None,
+    warnings: list[str],
+    *,
+    missing_head: str | None = None,
+) -> int:
+    try:
+        if worktree_dir.is_symlink():
+            raise ValueError("checkout is a symlink")
+        if worktree_dir.exists():
+            if not _has_existing_gitdir(worktree_dir):
+                raise ValueError("checkout gitdir is missing or invalid")
+            head_ref = _run_git(
+                ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"], worktree_dir,
+            )
+            head_ref.check_returncode()
+            head, ref = head_ref.stdout.splitlines()
+            if ref != (f"refs/heads/{branch}" if branch else "HEAD"):
+                raise ValueError("checkout branch differs from the worktree listing")
+        else:
+            # Git stores a prunable checkout's HEAD in the common gitdir.
+            head = missing_head
+        if not head or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head):
+            raise ValueError("worktree HEAD is missing or invalid")
+
+        # --branches matches --exclude against short branch names.
+        exclude = [f"--exclude={branch}"] if branch else []
+        result = _run_git(["rev-list", "--count", head, "--not", *exclude, "--branches", "--tags"], repo_root)
+        result.check_returncode()
+        return int(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        warnings.append(f"Could not count unmerged commits for {worktree_dir}: {exc}")
+    return 1
+
+
+def _worktree_age_hours(
+    repo_root: Path,
+    path: Path,
+    head: str | None,
+    now: float,
+    commit_times: dict[str, int | None],
+    warnings: list[str],
+) -> float | None:
+    if head and head not in commit_times:
+        commit_times[head] = None
+        try:
+            result = _run_git(["log", "-1", "--format=%ct", head, "--"], repo_root)
+            if result.returncode == 0:
+                commit_times[head] = int(result.stdout.strip())
+            else:
+                warnings.append(f"Could not read HEAD commit time for {path}: {result.stderr.strip()}")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            warnings.append(f"Could not read HEAD commit time for {path}: {exc}")
+
+    timestamps: list[float] = []
+    if head and (committed_at := commit_times[head]) is not None:
+        timestamps.append(committed_at)
+    try:
+        timestamps.append(path.lstat().st_mtime)
+    except OSError:
+        pass
+    return round(max(0.0, (now - max(timestamps)) / 3600.0), 3) if timestamps else None
+
+
 def list_task_worktrees(
     repo_path: str | None = ".",
     scan_roots: list[str] | None = None,
@@ -2215,7 +2324,7 @@ def list_task_worktrees(
     active_worktree_paths: set[str] | None = None,
     max_walk: int = LIST_WORKTREE_WALK_LIMIT,
 ) -> dict[str, Any]:
-    """List task worktrees under `.orch-worktrees/*` with orphan, dirty, age, and disk usage info."""
+    """List task worktrees with orphan, dirty, unmerged commit, age, and disk usage info."""
     _ = include_ledger_repos  # Reserved for Phase 2 Run Ledger integration
     warnings: list[str] = []
     repos = _discover_repos(repo_path, scan_roots, warnings)
@@ -2242,6 +2351,7 @@ def list_task_worktrees(
             continue
         real_wt_base = wt_base
         seen_names: set[str] = set()
+        commit_times: dict[str, int | None] = {}
 
         # 1. Entries present on disk under .orch-worktrees/*
         if wt_base.exists() and wt_base.is_dir() and not wt_base.is_symlink():
@@ -2251,8 +2361,22 @@ def list_task_worktrees(
                 warnings.append(f"Cannot scan {wt_base}: {exc}")
                 entries = []
 
+            # Orphan directories may have only an inferred branch name and no matching ref.
+            orphan_refs: set[str] | None = None
+            if entries:
+                try:
+                    refs = _run_git(["for-each-ref", "--format=%(refname)", "refs/heads/orch/"], repo_root)
+                    if refs.returncode == 0:
+                        orphan_refs = {ref.removeprefix("refs/heads/") for ref in refs.stdout.splitlines()}
+                    else:
+                        warnings.append(f"Could not list task branches in {repo_root}: {refs.stderr.strip()}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warnings.append(f"Could not list task branches in {repo_root}: {exc}")
+
             for entry in entries:
                 name = entry.name
+                if name == RECLAIM_LOCK_FILENAME:
+                    continue
                 seen_names.add(name)
                 wt_path = wt_base / name
                 is_sym = os.path.islink(wt_path)
@@ -2266,12 +2390,15 @@ def list_task_worktrees(
                 is_active = canonical_wt in normalized_active
                 is_dirty = _is_worktree_dirty(wt_path) if exists else False
 
-                age_hours: float | None = None
-                try:
-                    st = os.lstat(wt_path)
-                    age_hours = round(max(0.0, (now - st.st_mtime) / 3600.0), 3)
-                except OSError:
-                    age_hours = None
+                branch = meta.get("branch") if meta else f"orch/{name}"
+                unmerged = 0
+                if not is_sym and (
+                    meta or orphan_refs is None or branch in orphan_refs or os.path.lexists(wt_path / ".git")
+                ):
+                    unmerged = _count_unmerged_commits(repo_root, wt_path, branch, warnings)
+                age_hours = _worktree_age_hours(
+                    repo_root, wt_path, meta.get("head") if meta else None, now, commit_times, warnings,
+                )
 
                 disk_bytes, _, truncated = (
                     measure_worktree_disk_bytes(wt_path, max_walk=max_walk)
@@ -2284,7 +2411,8 @@ def list_task_worktrees(
                         "task_id": name,
                         "repo_root": str(repo_root),
                         "path": str(wt_path),
-                        "branch": meta.get("branch") if meta else f"orch/{name}",
+                        "branch": branch,
+                        "unmerged_commits": unmerged,
                         "registered": is_registered,
                         "prunable": is_prunable,
                         "exists": exists,
@@ -2304,15 +2432,19 @@ def list_task_worktrees(
             if wt_p.parent != real_wt_base:
                 continue
             name = wt_p.name
-            if name in seen_names:
+            if name in seen_names or name == RECLAIM_LOCK_FILENAME:
                 continue
             seen_names.add(name)
+            branch = meta.get("branch")
             worktrees.append(
                 {
                     "task_id": name,
                     "repo_root": str(repo_root),
                     "path": str(wt_base / name),
-                    "branch": meta.get("branch") or f"orch/{name}",
+                    "branch": branch,
+                    "unmerged_commits": _count_unmerged_commits(
+                        repo_root, wt_p, branch, warnings, missing_head=meta.get("head"),
+                    ),
                     "registered": not meta.get("prunable", False),
                     "prunable": bool(meta.get("prunable", False)),
                     "exists": False,
@@ -2320,7 +2452,9 @@ def list_task_worktrees(
                     "orphan": True,
                     "dirty": False,
                     "active": canonical_wt in normalized_active,
-                    "age_hours": None,
+                    "age_hours": _worktree_age_hours(
+                        repo_root, wt_p, meta.get("head"), now, commit_times, warnings,
+                    ),
                     "disk_bytes": 0,
                     "walk_truncated": False,
                 }
@@ -2341,7 +2475,6 @@ def list_task_worktrees(
 def _reclaim_single_worktree_entry(
     repo_root: Path,
     worktrees_base: Path,
-    canonical_primary: Path,
     entry: dict[str, Any],
     *,
     shared_directories: list[str],
@@ -2359,7 +2492,7 @@ def _reclaim_single_worktree_entry(
 
     real_target = Path(os.path.realpath(wt_path))
     if (
-        real_target == canonical_primary
+        real_target == repo_root
         or real_target.parent != worktrees_base
         or not real_target.is_relative_to(worktrees_base)
         or real_target == worktrees_base
@@ -2376,15 +2509,16 @@ def _reclaim_single_worktree_entry(
 
         is_git_wt = bool(entry.get("registered") or entry.get("prunable"))
         if is_git_wt:
-            if wt_path.exists():
-                _run_git(["worktree", "remove", "--force", "--", str(wt_path)], repo_root)
-            _run_git(["worktree", "prune"], repo_root)
+            # Remove only this registration. A global prune could drop a skipped detached HEAD.
+            removed = _run_git(["worktree", "remove", "--force", "--", str(wt_path)], repo_root)
+            if removed.returncode != 0:
+                return False, warnings, removed.stderr.strip()
 
         if wt_path.exists() and not os.path.islink(wt_path):
             real_target = Path(os.path.realpath(wt_path))
             if (
                 not os.path.islink(worktrees_base)
-                and real_target != canonical_primary
+                and real_target != repo_root
                 and real_target.parent == worktrees_base
                 and real_target.is_relative_to(worktrees_base)
                 and real_target != worktrees_base
@@ -2404,6 +2538,25 @@ def _reclaim_single_worktree_entry(
         return False, warnings, str(exc)
 
 
+@contextmanager
+def _reclaim_lock(worktrees_base: Path) -> Iterator[None]:
+    worktrees_base.mkdir(exist_ok=True)
+    base_fd = os.open(worktrees_base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lock_fd = os.open(
+            RECLAIM_LOCK_FILENAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=base_fd,
+        )
+    finally:
+        os.close(base_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise ValueError("reclaim lock is not a regular file")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock_fd)
+
+
 def reclaim_task_worktrees(
     repo_path: str = ".",
     max_age_hours: float = 24.0,
@@ -2413,18 +2566,42 @@ def reclaim_task_worktrees(
     *,
     active_worktree_paths: set[str] | None = None,
     delete_branch: bool = True,
+    include_unmerged: bool = False,
 ) -> dict[str, Any]:
-    """Reclaim stale/orphan task worktrees safely. Defaults to `dry_run=True` and skips dirty ones."""
+    """Reclaim stale or orphaned task worktrees, skipping dirty and unmerged ones by default."""
     repo_root, repo_err = resolve_primary_repo_root(repo_path)
     if repo_root is None:
         return {"status": "error", "error": repo_err or "Invalid git repository."}
 
     threshold_hours = max(0.0, float(max_age_hours))
-    canonical_primary = Path(os.path.realpath(repo_root))
     worktrees_base, base_err = _resolve_worktrees_base(repo_root)
     if worktrees_base is None:
         return {"status": "error", "error": base_err or "Invalid worktrees directory."}
 
+    try:
+        with nullcontext() if dry_run else _reclaim_lock(worktrees_base):
+            return _reclaim_task_worktrees(
+                repo_root, worktrees_base, threshold_hours,
+                dry_run=dry_run, include_dirty=include_dirty, task_ids=task_ids,
+                active_worktree_paths=active_worktree_paths, delete_branch=delete_branch,
+                include_unmerged=include_unmerged,
+            )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"status": "error", "error": f"Could not reclaim worktrees in {worktrees_base}: {exc}"}
+
+
+def _reclaim_task_worktrees(
+    repo_root: Path,
+    worktrees_base: Path,
+    threshold_hours: float,
+    *,
+    dry_run: bool,
+    include_dirty: bool,
+    task_ids: list[str] | None,
+    active_worktree_paths: set[str] | None,
+    delete_branch: bool,
+    include_unmerged: bool,
+) -> dict[str, Any]:
     listing = list_task_worktrees(
         repo_path=str(repo_root),
         active_worktree_paths=active_worktree_paths,
@@ -2450,7 +2627,7 @@ def reclaim_task_worktrees(
             continue
 
         real_target = Path(os.path.realpath(wt_path))
-        if real_target == canonical_primary:
+        if real_target == repo_root:
             skipped.append({"task_id": tid, "path": entry["path"], "reason": "primary_checkout"})
             continue
 
@@ -2460,6 +2637,10 @@ def reclaim_task_worktrees(
 
         if entry["active"]:
             skipped.append({"task_id": tid, "path": entry["path"], "reason": "active"})
+            continue
+
+        if entry["unmerged_commits"] and not include_unmerged:
+            skipped.append({"task_id": tid, "path": entry["path"], "reason": "unmerged_commits"})
             continue
 
         if entry["dirty"] and not include_dirty:
@@ -2485,10 +2666,33 @@ def reclaim_task_worktrees(
             shared_dirs = []
 
         for entry in candidates:
+            wt_path = Path(entry["path"])
+            dirty = _is_worktree_dirty(wt_path)
+            reason = None
+            is_git_wt = entry["registered"] or entry["prunable"]
+            if is_git_wt or entry["unmerged_commits"] or os.path.lexists(wt_path / ".git"):
+                missing_head = None
+                if is_git_wt and not wt_path.exists():
+                    missing_head = next(
+                        (
+                            meta.get("head") for meta in parse_git_worktree_porcelain(repo_root)
+                            if meta["canonical_path"] == entry["path"] and meta.get("branch") == entry["branch"]
+                        ),
+                        None,
+                    )
+                unmerged = _count_unmerged_commits(
+                    repo_root, wt_path, entry["branch"], warnings, missing_head=missing_head,
+                )
+                if unmerged and not include_unmerged:
+                    reason = "unmerged_commits"
+            if reason is None and dirty and not include_dirty:
+                reason = "dirty"
+            if reason:
+                skipped.append({"task_id": entry["task_id"], "path": entry["path"], "reason": reason})
+                continue
             cleaned, entry_warnings, err = _reclaim_single_worktree_entry(
                 repo_root,
                 worktrees_base,
-                canonical_primary,
                 entry,
                 shared_directories=shared_dirs,
                 delete_branch=delete_branch,
@@ -2501,7 +2705,7 @@ def reclaim_task_worktrees(
                         "path": entry["path"],
                         "disk_bytes": entry["disk_bytes"],
                         "orphan": entry["orphan"],
-                        "dirty": entry["dirty"],
+                        "dirty": dirty,
                     }
                 )
                 reclaimed_bytes += int(entry["disk_bytes"])
@@ -2509,15 +2713,13 @@ def reclaim_task_worktrees(
                 warnings.append(
                     f"Failed to reclaim '{entry['task_id']}': {err or 'unknown error'}"
                 )
-        if candidates:
-            _run_git(["worktree", "prune"], repo_root)
-
     return {
         "status": "success",
         "repo_root": str(repo_root),
         "dry_run": dry_run,
         "max_age_hours": threshold_hours,
         "include_dirty": include_dirty,
+        "include_unmerged": include_unmerged,
         "candidates": candidates,
         "reclaimed": reclaimed,
         "skipped": skipped,

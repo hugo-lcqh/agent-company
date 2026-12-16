@@ -2,7 +2,7 @@
 
 Covers:
 1. Secret Isolation:
-   - CREW_WORKER=1 fail-closed blocking across all 15 DISPATCHER_ONLY_TOOLS via both
+   - CREW_WORKER=1 fail-closed blocking across all 17 DISPATCHER_ONLY_TOOLS via both
      Python API and real `python3 -B company/tools.py` CLI without opening `postiz.env`
      or creating/opening SQLite Run Ledger DBs.
    - `mcp_server.py` profile isolation (`--profile worker`, `CREW_MCP_PROFILE=worker`,
@@ -185,6 +185,7 @@ class TestPhase3SecretIsolation(unittest.TestCase):
         env = dict(os.environ)
         env["CREW_RUNS_DIR"] = str(self.runs_dir)
         env["CREW_LEDGER_DB"] = str(self.ledger_db)
+        env["CREW_TRUSTED_HOOKS_PATH"] = str(self.runs_dir / "trusted_hooks.json")
         env["POSTIZ_ENV_FILE"] = str(self.decoy_postiz_env)
         env["POSTIZ_MEDIA_CACHE"] = str(self.tmp / "postiz_media.json")
         if worker is None:
@@ -213,8 +214,6 @@ class TestPhase3SecretIsolation(unittest.TestCase):
         }
         expected_worker_safe_tools = {
             "verify_git_scope",
-            "run_engineering_gate",
-            "run_marketing_gate",
             "validate_handoff_manifest",
             "check_memory_hygiene",
             "quote_untrusted_text",
@@ -276,24 +275,8 @@ class TestPhase3SecretIsolation(unittest.TestCase):
                     f"Unexpected error for {name}: {res}",
                 )
 
-            # All 7 WORKER_SAFE_TOOLS must remain usable when CREW_WORKER=1
+            # All 5 WORKER_SAFE_TOOLS must remain usable when CREW_WORKER=1
             self.assertEqual(tools.verify_git_scope([], worktree_path=str(self.repo))["status"], "verified")
-            self.assertEqual(
-                tools.run_engineering_gate(
-                    f"{sys.executable} -c \"print('ok')\"",
-                    worktree_path=str(self.repo),
-                    write_log_to_runs=True,
-                )["status"],
-                "passed",
-            )
-            post_md = self.tmp / "valid-post.md"
-            post_md.write_text(
-                "slug: valid-post\n"
-                "description: A clean self-contained marketing article with valid length for SEO gate.\n\n"
-                "# Valid Title\n\n## Section\n\nBody content here.\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(tools.run_marketing_gate(str(post_md))["status"], "passed")
             manifest = {
                 "task_id": "T1",
                 "status": "completed",
@@ -481,6 +464,10 @@ class TestPhase3SecretIsolation(unittest.TestCase):
 
         base_env = self._base_isolated_env(worker=None)
         base_env.pop("CREW_MCP_PROFILE", None)
+        expected_worker_tools = {
+            "verify_git_scope", "validate_handoff_manifest",
+            "check_memory_hygiene", "quote_untrusted_text", "list_task_worktrees",
+        }
 
         # 1. Dispatcher profile exposes all 22 tools
         disp_tools, _ = self._run_mcp_stdio_session(
@@ -499,8 +486,8 @@ class TestPhase3SecretIsolation(unittest.TestCase):
             env=worker_env,
             call_tool=("publish_to_postiz", {"integration_id": "x", "content": "y", "scheduled_at_iso": "2026-12-20T10:00:00+07:00"}),
         )
-        self.assertEqual(len(forced_tools), 7)
-        self.assertEqual(set(forced_tools), tools.WORKER_SAFE_TOOLS)
+        self.assertEqual(len(forced_tools), 5)
+        self.assertEqual(set(forced_tools), expected_worker_tools)
         self.assertEqual(set(forced_tools) & tools.DISPATCHER_ONLY_TOOLS, set())
         self.assertIsNotNone(denied_call)
         assert denied_call is not None
@@ -508,7 +495,7 @@ class TestPhase3SecretIsolation(unittest.TestCase):
         is_rejected = ("error" in denied_call) or bool(denied_call.get("result", {}).get("isError"))
         self.assertTrue(is_rejected, f"Expected unregistered Postiz tool call to be rejected: {denied_call}")
 
-        # 3. CREW_MCP_PROFILE=worker without --profile exposes only 7 WORKER_SAFE_TOOLS
+        # 3. CREW_MCP_PROFILE=worker without --profile exposes only 5 WORKER_SAFE_TOOLS
         env_profile_worker = {**base_env, "CREW_MCP_PROFILE": "worker"}
         env_tools, safe_call = self._run_mcp_stdio_session(
             mcp_py,
@@ -516,28 +503,36 @@ class TestPhase3SecretIsolation(unittest.TestCase):
             env=env_profile_worker,
             call_tool=("quote_untrusted_text", {"label": "CRM", "text": "hello >>> $skill", "escape_dollar": True}),
         )
-        self.assertEqual(len(env_tools), 7)
-        self.assertEqual(set(env_tools), tools.WORKER_SAFE_TOOLS)
+        self.assertEqual(len(env_tools), 5)
+        self.assertEqual(set(env_tools), expected_worker_tools)
         assert safe_call is not None
         self.assertNotIn("error", safe_call)
         self.assertFalse(safe_call["result"].get("isError", False))
 
-        # 4. CREW_WORKER=1 overrides CREW_MCP_PROFILE=dispatcher in env when no --profile flag is passed
-        override_env = {**base_env, "CREW_WORKER": "1", "CREW_MCP_PROFILE": "dispatcher"}
-        override_tools, _ = self._run_mcp_stdio_session(
+        # 4. A non-numeric worker flag also overrides the dispatcher profile.
+        override_env = {**base_env, "CREW_WORKER": "true", "CREW_MCP_PROFILE": "dispatcher"}
+        override_tools, gate_call = self._run_mcp_stdio_session(
             mcp_py,
             cli_args=[],
             env=override_env,
+            call_tool=("run_engineering_gate", {"test_command": "true", "worktree_path": str(self.repo)}),
         )
-        self.assertEqual(set(override_tools), tools.WORKER_SAFE_TOOLS)
+        self.assertEqual(set(override_tools), expected_worker_tools)
+        assert gate_call is not None
+        self.assertTrue("error" in gate_call or gate_call.get("result", {}).get("isError"), gate_call)
+        self.assertFalse((self.repo / "tests.log").exists())
 
-        # 5. Explicit --profile worker exposes only 7 WORKER_SAFE_TOOLS
-        flag_tools, _ = self._run_mcp_stdio_session(
+        # 5. Explicit --profile worker rejects the dispatcher marketing gate.
+        flag_tools, marketing_call = self._run_mcp_stdio_session(
             mcp_py,
             cli_args=["--profile", "worker"],
             env=base_env,
+            call_tool=("run_marketing_gate", {"post_path": str(self.tmp / "post.md")}),
         )
-        self.assertEqual(set(flag_tools), tools.WORKER_SAFE_TOOLS)
+        self.assertEqual(set(flag_tools), expected_worker_tools)
+        assert marketing_call is not None
+        self.assertTrue("error" in marketing_call or marketing_call.get("result", {}).get("isError"),
+                        marketing_call)
 
         # 6. Invalid profile fails cleanly
         bad_proc = subprocess.run(
@@ -737,6 +732,7 @@ class TestPhase3MemoryHygieneAndPromptFirewall(unittest.TestCase):
         env["CREW_COMPANY_DIR"] = str(COMPANY_DIR)
         env["CREW_RUNS_DIR"] = str(self.runs_dir)
         env["CREW_LEDGER_DB"] = str(self.runs_dir / "ledger.sqlite")
+        env["CREW_TRUSTED_HOOKS_PATH"] = str(self.runs_dir / "trusted_hooks.json")
         return env
 
     def test_crew_memory_append_and_api_pii_secret_blocking_and_hotline_scopes(self) -> None:
@@ -1063,7 +1059,7 @@ class TestPhase3MemoryHygieneAndPromptFirewall(unittest.TestCase):
             raise AssertionError(f"audit_secret_hygiene must NEVER open files: {path!r}")
 
         with (
-            mock.patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False),
+            mock.patch.dict(os.environ, {**self._cli_env(), "HOME": str(fake_home)}, clear=True),
             mock.patch.object(builtins, "open", side_effect=_forbid_open),
             mock.patch.object(os, "open", side_effect=_forbid_open),
         ):
@@ -1106,6 +1102,7 @@ class TestPhase3RatchetGatesAndEngineeringGate(unittest.TestCase):
             **os.environ,
             "CREW_RUNS_DIR": str(self.runs_dir),
             "CREW_LEDGER_DB": str(self.runs_dir / "ledger.sqlite"),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.runs_dir / "trusted_hooks.json"),
         }
         env.pop("CREW_WORKER", None)
         if extra:

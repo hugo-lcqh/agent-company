@@ -96,7 +96,7 @@ def _install_fake_cli_shims(bin_dir: Path) -> None:
         log_file = home / "shim_calls.jsonl"
         with open(log_file, "a", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            lf.write(json.dumps({"engine": "codex", "model": model, "cwd": cwd}) + "\\n")
+            lf.write(json.dumps({"engine": "codex", "model": model, "cwd": cwd, "args": args}) + "\\n")
             lf.flush()
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
@@ -189,7 +189,7 @@ def _install_fake_cli_shims(bin_dir: Path) -> None:
         log_file = home / "shim_calls.jsonl"
         with open(log_file, "a", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            lf.write(json.dumps({"engine": "agy", "model": model, "cwd": cwd}) + "\\n")
+            lf.write(json.dumps({"engine": "agy", "model": model, "cwd": cwd, "args": args}) + "\\n")
             lf.flush()
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
@@ -281,6 +281,13 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self.runs_dir = self.tmp / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.runs_dir / "ledger.sqlite"
+        self.run_state_env = {
+            "CREW_RUNS_DIR": str(self.runs_dir),
+            "CREW_LEDGER_DB": str(self.db_path),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.runs_dir / "trusted_hooks.json"),
+        }
+        self.enterContext(mock.patch.dict(os.environ, self.run_state_env))
+        os.environ.pop("CREW_WORKER", None)
         self.company_dir = self.tmp / "company"
         self.company_dir.mkdir(parents=True, exist_ok=True)
         for name in ("workers.json", "chains.json", "contract.md", "tools.py", "schemas", "lib"):
@@ -305,8 +312,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         env["HOME"] = str(self.fake_home)
         env["PATH"] = f"{self.fake_bin}{os.pathsep}{env.get('PATH', '')}"
         env["CREW_COMPANY_DIR"] = str(self.company_dir)
-        env["CREW_RUNS_DIR"] = str(self.runs_dir)
-        env["CREW_LEDGER_DB"] = str(self.db_path)
+        env.update(self.run_state_env)
         if extra:
             env.update(extra)
         return env
@@ -391,6 +397,68 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self.assertNotIn("notify", inspect.signature(run_ledger.create_decision_gate).parameters)
         self.assertNotIn("notify", inspect.signature(run_ledger.RunLedger.create_decision_gate).parameters)
         self.assertNotIn("notify", inspect.signature(tools.create_decision_gate).parameters)
+
+    def test_planner_cli_passes_only_the_scoped_run_directory_to_both_engines(self) -> None:
+        repo = _init_git_repo(self.tmp / "planner-repo")
+        self._set_custom_chains({"think": [
+            {"engine": "codex", "model": "planner-codex"},
+            {"engine": "agy", "model": "planner-agy"},
+        ]})
+        self._set_shim_rules([{"engine": "codex", "action": "fail", "stderr": "engine stopped"}])
+        (self.runs_dir / "linked").symlink_to(self.runs_dir / "actual-plan", target_is_directory=True)
+        calls_log = self.fake_home / "shim_calls.jsonl"
+        for slug, expected in (("actual-plan", [str(self.runs_dir / "actual-plan")]), ("linked", [])):
+            with self.subTest(slug=slug):
+                proc = self._run_crew(
+                    "architect", f"Spec ghi vào {self.runs_dir}/{slug}/spec.md", cwd=repo,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(len(proc.stdout.splitlines()), 2, proc.stdout)
+                calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+                self.assertEqual([call["engine"] for call in calls], ["codex", "agy"])
+                for call in calls:
+                    args = call["args"]
+                    self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--add-dir"], expected)
+                calls_log.unlink()
+
+    def test_crew_cli_records_cooldowns_only_for_errors_in_stderr_tail(self) -> None:
+        repo = _init_git_repo(self.tmp / "stderr-repo")
+        self._set_custom_chains({"code": [{"engine": "codex", "model": "stderr-test"}]})
+        earlier_output = "account suspended\nHTTP 429\n" + "normal output\n" * 20
+        ledger = run_ledger.RunLedger(self.db_path)
+        for task_id, ending, outcome in (("T1", "SyntaxError", "failed"), ("T2", "HTTP 429", "quota_exceeded")):
+            with self.subTest(task_id=task_id):
+                self._set_shim_rules([{"action": "fail", "stderr": earlier_output + ending + "\n"}])
+                proc = self._run_crew("coder", f"Task {task_id}", cwd=repo, extra_env={"CREW_RUN_ID": "stderr"})
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                attempts = [a for a in ledger.list_attempts() if a["task_id"] == task_id]
+                self.assertEqual([a["outcome"] for a in attempts], [outcome])
+                state = self.runs_dir / "cooldowns.json"
+                entries = json.loads(state.read_text()) if state.exists() else {}
+                self.assertEqual("codex/stderr-test" in entries, outcome == "quota_exceeded", entries)
+
+    def test_crew_cli_refuses_workspaces_containing_protected_run_state(self) -> None:
+        workspace = self.tmp / "workspace"
+        state = workspace / "state"
+        state.mkdir(parents=True)
+        alias = self.tmp / "state-alias"
+        alias.symlink_to(state, target_is_directory=True)
+        self._set_shim_rules([{"action": "ok", "task_id": "T-SAFE"}])
+
+        for role, cwd, path_env, path, label in (
+            ("coder", self.runs_dir, "CREW_RUNS_DIR", self.runs_dir, "RUNS"),
+            ("architect", workspace, "CREW_RUNS_DIR", alias / "runs", "RUNS"),
+            ("security_reviewer", workspace, "CREW_LEDGER_DB", alias / "custom.sqlite", "ledger"),
+            ("coder", state, "CREW_TRUSTED_HOOKS_PATH", alias / "custom.json", "trust store"),
+        ):
+            with self.subTest(role=role, cwd=cwd, path_env=path_env):
+                proc = self._run_crew(role, "Task T-SAFE", cwd=cwd, extra_env={path_env: str(path)})
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("refusing", proc.stderr)
+                self.assertIn(label, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertFalse((self.fake_home / "shim_calls.jsonl").exists())
+        self.assertFalse((state / "runs").exists())
 
     # --- 2. Multi-process & Multi-thread SQLite WAL Concurrency + Permissions ---
 
@@ -1397,7 +1465,9 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
                     "engine": "agy",
                     "model": "m-quota",
                     "action": "fail",
-                    "stderr": "Individual quota reached. Resets in 2m.",
+                    "stderr": "earlier command output: account suspended\n"
+                    + "normal command output\n" * 20
+                    + "Individual quota reached. Resets in 2m.",
                 },
                 {
                     "engine": "codex",
@@ -1528,8 +1598,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         env_file = self.tmp / "postiz.env"
         cache_path = self.tmp / "media-cache.json"
         postiz_env = {
-            "CREW_RUNS_DIR": str(self.runs_dir),
-            "CREW_LEDGER_DB": str(self.db_path),
+            **self.run_state_env,
             "POSTIZ_API_URL": "https://postiz.example.com",
             "POSTIZ_API_KEY": "test-api-key",
             "POSTIZ_ENV_FILE": str(env_file),
@@ -1615,6 +1684,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
                 extra={
                     "CREW_RUNS_DIR": str(isolated_db.parent),
                     "CREW_LEDGER_DB": str(isolated_db),
+                    "CREW_TRUSTED_HOOKS_PATH": str(isolated_db.parent / "trusted_hooks.json"),
                 }
             ),
             capture_output=True,

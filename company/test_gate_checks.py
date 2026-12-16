@@ -330,6 +330,68 @@ class TestScanGitDiffSecrets(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 1.0, msg=f"ReDoS regression: took {elapsed:.2f}s")
 
+    def test_yaml_scalar_is_detected_in_tracked_and_untracked_additions(self) -> None:
+        _init_git_repo(self.repo)
+        tracked = self.repo / "tracked.yml"
+        tracked.write_text("service: demo\n", encoding="utf-8")
+        _git(self.repo, "add", tracked.name)
+        _git(self.repo, "commit", "-qm", "Track service configuration")
+
+        scalar = "  api_key: >- # continued secret\n    synthetic-line-one\n    synthetic-line-two\n"
+        tracked.write_text("service: demo\nsecrets:\n" + scalar, encoding="utf-8")
+        (self.repo / "untracked.yml").write_text("secrets:\n" + scalar, encoding="utf-8")
+
+        result = gate_checks.scan_git_diff_secrets(str(self.repo))
+        self.assertFalse(result["passed"])
+        self.assertEqual(
+            {(item["file"], item["line"], item["rule"]) for item in result["findings"]},
+            {("tracked.yml", 3, "secret_assignment"), ("untracked.yml", 2, "secret_assignment")},
+        )
+        self.assertNotIn("synthetic-line", json.dumps(result))
+
+    def test_git_diff_flags_new_value_under_unchanged_yaml_secret_header(self) -> None:
+        _init_git_repo(self.repo)
+        path = self.repo / "settings.yml"
+        path.write_text("api_key: |\n  changeme\n", encoding="utf-8")
+        _git(self.repo, "add", path.name)
+        _git(self.repo, "commit", "-qm", "Track settings template")
+        self.assertTrue(gate_checks.scan_git_diff_secrets(str(self.repo))["passed"])
+
+        value = "synthetic-config-value-123"
+        path.write_text(f"api_key: |\n  {value}\n", encoding="utf-8")
+        result = gate_checks.scan_git_diff_secrets(str(self.repo))
+        self.assertFalse(result["passed"], result)
+        self.assertEqual(result["findings"], [
+            {"file": path.name, "line": 2, "rule": "secret_assignment", "preview": "[REDACTED]"},
+        ])
+        self.assertNotIn(value, json.dumps(result))
+
+    def test_yaml_context_applies_to_added_body_lines_only(self) -> None:
+        _init_git_repo(self.repo)
+        path = self.repo / "service settings.YAML"
+        (self.repo / ".gitattributes").write_text("*.YAML text eol=crlf\n", encoding="utf-8")
+        initial = (
+            'service:\n  "client_secret": >- # folded\n    committed value\n'
+            '    replace first\n\n    keep this\n    replace second\n'
+            '  description: |\n    old description\n'
+        )
+        path.write_text(initial, encoding="utf-8", newline="\r\n")
+        _git(self.repo, "add", ".gitattributes", path.name)
+        _git(self.repo, "commit", "-qm", "Track folded settings")
+        path.write_text(
+            initial.replace("replace first", "first new value")
+            .replace("replace second", "  second new value")
+            .replace("old description", "new description"),
+            encoding="utf-8",
+            newline="\r\n",
+        )
+
+        result = gate_checks.scan_git_diff_secrets(str(self.repo))
+        self.assertEqual(result["findings"], [
+            {"file": path.name, "line": line, "rule": "secret_assignment", "preview": "[REDACTED]"}
+            for line in (4, 7)
+        ])
+
 
 class TestCheckNewFileLineBudget(unittest.TestCase):
     def setUp(self) -> None:

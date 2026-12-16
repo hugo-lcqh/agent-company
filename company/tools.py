@@ -39,14 +39,16 @@ from lib import worktree_ops as _worktree_ops  # noqa: E402
 WORKER_SAFE_TOOLS: frozenset[str] = frozenset(
     {
         "verify_git_scope",
-        "run_engineering_gate",
-        "run_marketing_gate",
         "validate_handoff_manifest",
         "check_memory_hygiene",
         "quote_untrusted_text",
         "list_task_worktrees",
     }
 )
+
+# Gates stay callable from a worker's own CLI (they run inside its sandbox); they are only kept off the
+# MCP worker profile, because the MCP server runs outside any worker sandbox.
+WORKER_CLI_ONLY_TOOLS: frozenset[str] = frozenset({"run_engineering_gate", "run_marketing_gate"})
 
 DISPATCHER_ONLY_TOOLS: frozenset[str] = frozenset(
     {
@@ -69,9 +71,14 @@ DISPATCHER_ONLY_TOOLS: frozenset[str] = frozenset(
 )
 
 
+def is_worker_env() -> bool:
+    """Return whether CREW_WORKER is nonempty and different from '0'."""
+    return os.environ.get("CREW_WORKER", "") not in ("", "0")
+
+
 def _deny_if_worker(tool_name: str) -> dict[str, Any] | None:
-    """Fail-closed guard blocking dispatcher-only tools inside worker processes (CREW_WORKER=1)."""
-    if os.environ.get("CREW_WORKER") == "1":
+    """Fail-closed guard blocking dispatcher-only tools inside worker processes."""
+    if is_worker_env():
         return {
             "status": "error",
             "error": f"Permission denied for worker (CREW_WORKER=1): {tool_name}",
@@ -170,7 +177,7 @@ def list_task_worktrees(
     :param include_ledger_repos: Also include repositories recorded in the SQLite Run Ledger (default: False).
     :returns: Dictionary with worktree list, orphan/dirty counts, and disk usage totals.
     """
-    if os.environ.get("CREW_WORKER") == "1":
+    if is_worker_env():
         include_ledger_repos = False
         scan_roots = None
         if repo_path is None:
@@ -203,10 +210,12 @@ def reclaim_task_worktrees(
     dry_run: bool = True,
     include_dirty: bool = False,
     task_ids: list[str] | None = None,
+    *,
+    include_unmerged: bool = False,
 ) -> dict[str, Any]:
     """Reclaim stale or orphaned task worktrees under `.orch-worktrees/*`.
 
-    Defaults to `dry_run=True` and skips dirty worktrees unless `include_dirty=True`.
+    Defaults to `dry_run=True` and skips dirty worktrees and worktrees with unmerged commits.
     Never removes the primary checkout or worktrees attached to active tasks in the Run Ledger.
 
     :param repo_path: Path to the target git repository (default: '.').
@@ -214,10 +223,13 @@ def reclaim_task_worktrees(
     :param dry_run: Preview candidates without deleting anything (default: True).
     :param include_dirty: Allow reclaiming worktrees with uncommitted changes (default: False).
     :param task_ids: Optional list of specific task IDs to filter candidates.
+    :param include_unmerged: Allow reclaiming worktrees with unmerged commits (default: False).
     :returns: Dictionary with candidates, reclaimed/skipped lists, and byte totals.
     """
     if (denied := _deny_if_worker("reclaim_task_worktrees")) is not None:
         return denied
+    if not isinstance(include_unmerged, bool):
+        return {"status": "error", "error": "include_unmerged must be a boolean."}
     active_paths, _ = _read_ledger_worktree_context(repo_path=repo_path, include_repos=False)
     return _worktree_ops.reclaim_task_worktrees(
         repo_path=repo_path,
@@ -225,6 +237,7 @@ def reclaim_task_worktrees(
         dry_run=dry_run,
         include_dirty=include_dirty,
         task_ids=task_ids,
+        include_unmerged=include_unmerged,
         active_worktree_paths=active_paths,
     )
 
@@ -244,21 +257,8 @@ def verify_git_scope(allowed_files: list[str], worktree_path: str = ".") -> dict
         return {"status": "error", "error": f"Worktree path does not exist: {worktree_path}"}
 
     try:
-        git_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
-        }
-        git_env["GIT_TERMINAL_PROMPT"] = "0"
-        status_res = subprocess.run(
-            ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
-            cwd=str(target_path),
-            env=git_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=False,
-            check=False,
-            timeout=30.0,
+        status_res = _gate_checks._run_git(
+            ["status", "--porcelain", "-z", "--untracked-files=all"], target_path
         )
 
         if status_res.returncode != 0:
@@ -366,7 +366,7 @@ def _write_engineering_gate_log_to_runs(target_path: Path, content: str) -> Path
 def _build_scrubbed_gate_env() -> dict[str, str]:
     """Return scrubbed subprocess environment for engineering/marketing gate execution."""
     env = _gate_checks.build_gate_env()
-    if os.environ.get("CREW_WORKER") == "1":
+    if is_worker_env():
         env["CREW_WORKER"] = "1"
     return env
 
@@ -378,7 +378,7 @@ def run_engineering_gate(
     write_log_to_runs: bool = False,
     allow_repo_gate_commands: bool = False,
 ) -> dict[str, Any]:
-    """Execute unit tests, linter (ruff), security scan (bandit), and static gates in worktree_path.
+    """Execute unit tests, linter (ruff), security scan (bandit), and static gates as dispatcher.
 
     Runs commands independently in a scrubbed environment and writes redacted test logs to
     `tests.log` (or under `CREW_RUNS_DIR/logs/` when `write_log_to_runs=True` so `git status`
@@ -388,16 +388,13 @@ def run_engineering_gate(
     :param worktree_path: Target directory where code resides (default: '.').
     :param run_static_gates: Run git-diff secret scan, line budget, and ratchet checks (default: True).
     :param write_log_to_runs: Write log to CREW_RUNS_DIR/logs instead of worktree/tests.log (default: False).
-    :param allow_repo_gate_commands: Allow untrusted repo ratchet commands from .agent-company.json (default: False; forced False when CREW_WORKER=1).
+    :param allow_repo_gate_commands: Allow untrusted repo ratchet commands from .agent-company.json (default: False).
     :returns: Test, linter, security, and static gate status along with log file location.
     """
     target_path = Path(worktree_path).resolve()
     log_file = target_path / "tests.log"
     logs: list[str] = []
     gate_env = _build_scrubbed_gate_env()
-    effective_allow_repo_commands = (
-        False if os.environ.get("CREW_WORKER") == "1" else bool(allow_repo_gate_commands)
-    )
 
     tests_passed = False
     linter_passed = True
@@ -480,7 +477,7 @@ def run_engineering_gate(
         try:
             static_gates = _gate_checks.run_static_gates(
                 str(target_path),
-                allow_repo_commands=effective_allow_repo_commands,
+                allow_repo_commands=bool(allow_repo_gate_commands),
             )
             static_passed = bool(static_gates.get("passed"))
             secret_scan = static_gates.get("secret_scan")
@@ -845,7 +842,7 @@ class _MultipartFileStream:
 
 def _get_postiz_config() -> tuple[str, str]:
     """Resolve normalized Postiz API Base URL and API key from env or postiz.env."""
-    if os.environ.get("CREW_WORKER") == "1":
+    if is_worker_env():
         raise PermissionError("Permission denied for worker (CREW_WORKER=1): postiz config")
     raw_url = os.environ.get("POSTIZ_API_URL", "").strip()
     api_key = os.environ.get("POSTIZ_API_KEY", "").strip()
@@ -873,7 +870,7 @@ def _get_postiz_config() -> tuple[str, str]:
 
 def _current_postiz_api_key() -> str:
     """Best-effort lookup of configured Postiz API key for error sanitization without raising."""
-    if os.environ.get("CREW_WORKER") == "1":
+    if is_worker_env():
         return ""
     try:
         _, key = _get_postiz_config()

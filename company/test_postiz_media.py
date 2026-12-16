@@ -52,25 +52,22 @@ class PostizMultiFormatTestSuite(unittest.TestCase):
         self.cache_path = self.tmp / "nested" / "postiz_media.json"
         self.env_file = self.tmp / "missing_postiz.env"
 
-        self._saved_env = {
-            k: os.environ.get(k)
-            for k in ("POSTIZ_API_URL", "POSTIZ_API_KEY", "POSTIZ_ENV_FILE", "POSTIZ_MEDIA_CACHE")
-        }
-        os.environ["POSTIZ_API_URL"] = "https://postiz.example.com"
-        os.environ["POSTIZ_API_KEY"] = "test-api-key"
-        os.environ["POSTIZ_ENV_FILE"] = str(self.env_file)
-        os.environ["POSTIZ_MEDIA_CACHE"] = str(self.cache_path)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CREW_RUNS_DIR": str(self.tmp / "runs"),
+            "CREW_LEDGER_DB": str(self.tmp / "runs" / "ledger.sqlite"),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.tmp / "runs" / "trusted_hooks.json"),
+            "POSTIZ_API_URL": "https://postiz.example.com",
+            "POSTIZ_API_KEY": "test-api-key",
+            "POSTIZ_ENV_FILE": str(self.env_file),
+            "POSTIZ_MEDIA_CACHE": str(self.cache_path),
+        }))
+        os.environ.pop("CREW_WORKER", None)
 
         self._had_httpx = "httpx" in sys.modules
         self._saved_httpx = sys.modules.get("httpx")
         sys.modules["httpx"] = None  # Simulate environments without httpx
 
     def tearDown(self) -> None:
-        for k, val in self._saved_env.items():
-            if val is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = val
         if self._had_httpx:
             sys.modules["httpx"] = self._saved_httpx
         else:

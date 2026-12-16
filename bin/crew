@@ -28,7 +28,7 @@ LEDGER_DB = (
     if os.environ.get("CREW_LEDGER_DB", "").strip()
     else RUNS / "ledger.sqlite"
 )
-WRITES_RUNS = {"architect", "strategist"}  # only planners may write into RUNS
+WRITES_RUNS = {"architect", "strategist"}
 MARKETING_ROLES = {"strategist", "seo_writer", "copywriter", "social", "designer", "qc"}
 CODEX_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
 SUBCOMMANDS = {"status", "needs-you", "gate", "health", "memory"}
@@ -43,6 +43,7 @@ FILES_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 SPEC_PATH_RE = re.compile(r"spec\s*:\s*([^\s)\"']+company-runs/[^\s)\"']+\.md)", re.IGNORECASE)
+PLANNER_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 COOLDOWN_LOCK = threading.Lock()
 
 _REPO_COMPANY = Path(__file__).resolve().parent.parent / "company"
@@ -51,7 +52,7 @@ for _path_entry in (str(_REPO_COMPANY), str(COMPANY)):
         sys.path.insert(0, _path_entry)
 
 import tools  # noqa: E402  (stdlib-only at import time)
-from lib import engine_health, memory_guard, run_ledger  # noqa: E402
+from lib import engine_health, memory_guard, run_ledger, worktree_ops  # noqa: E402
 
 QUOTA_RE = engine_health.QUOTA_RE
 ACCOUNT_BLOCKED_RE = engine_health.ACCOUNT_BLOCKED_RE
@@ -331,12 +332,51 @@ def usage(all_workers, all_chains):
     sys.exit(2)
 
 
-def build_workspace_note(cwd, role, readonly):
-    if readonly:
+def _same_location(path, other):
+    if path == other:
+        return True
+    # realpath can preserve alternate spellings on case-insensitive filesystems.
+    try:
+        return path.samefile(other)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _is_reserved_run_name(name):
+    name = name.casefold()
+    return name in run_ledger._RUNS_DIR_OWNED_NAMES or name.startswith(run_ledger.DEFAULT_LEDGER_FILENAME)
+
+
+def _planner_write_dir(brief, run_id):
+    # Capture the first component before validating it, so invalid paths cannot trigger the fallback.
+    match = re.search(rf"(?<![\w.-])(?:{re.escape(str(RUNS))}|(?i:company-runs))/([^/\r\n]*)/", brief)
+    slug = match.group(1) if match else run_ledger._sanitize_slug(run_id, fallback="run")
+    if not PLANNER_SLUG_RE.fullmatch(slug) or _is_reserved_run_name(slug):
+        print("crew: warning: invalid or reserved planner run slug", file=sys.stderr)
+        return None
+
+    path = RUNS / slug
+    try:
+        root = RUNS.resolve()
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        resolved = path.resolve(strict=True)
+        if resolved != root / slug or path.is_symlink():
+            raise ValueError("planner directory must be a direct non-symlink child of the runs directory")
+        for entry in root.iterdir():
+            if _is_reserved_run_name(entry.name) and _same_location(entry.resolve(), resolved):
+                raise ValueError(f"planner directory resolves to reserved RUNS path {entry.name}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"crew: warning: cannot use planner write directory {path}: {exc}", file=sys.stderr)
+        return None
+    return path
+
+
+def build_workspace_note(cwd, role, readonly, write_dir=None):
+    if readonly or (role in WRITES_RUNS and write_dir is None):
         return f"Thư mục làm việc: {cwd} (vai trò CHỈ ĐỌC: tuyệt đối không tạo, sửa hay xoá bất kỳ file nào)."
     if role in WRITES_RUNS:
         return (f"Thư mục dự án: {cwd} (chỉ đọc để khảo sát; chỉ ghi đúng file kế hoạch/brief tại đường dẫn "
-                f"được giao dưới {RUNS}, không sửa file trong thư mục dự án).")
+                f"được giao dưới {write_dir}, không sửa file trong thư mục dự án).")
     return f"Thư mục làm việc: {cwd} (mọi đường dẫn tương đối tính từ đây; chỉ tạo/sửa file trong phạm vi được giao)."
 
 
@@ -350,11 +390,15 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
     cwd = os.getcwd()
     spec = workers[role]
     readonly = bool(spec.get("readonly", False))
-    dirs = [str(RUNS)] if role in WRITES_RUNS else []
+    run_id, task_id = run_ledger.infer_run_and_task(
+        brief, role, cwd, f"{role}-{slot}", os.environ.get("CREW_RUN_ID")
+    )
+    write_dir = _planner_write_dir(brief, run_id) if role in WRITES_RUNS and not readonly else None
+    dirs = [str(write_dir)] if write_dir is not None else []
     schema = COMPANY / "schemas" / f"{role}.json"
     schema = str(schema if schema.exists() else COMPANY / "schemas/manifest.json")
     # Task first: Codex/Habblaud session lists title the worker by the prompt's opening words.
-    ws_note = build_workspace_note(cwd, role, readonly)
+    ws_note = build_workspace_note(cwd, role, readonly, write_dir)
     prompt = f"{brief}\n\n{ws_note}\n\n---\n{spec['prompt']}\n\n{(COMPANY / 'contract.md').read_text(encoding='utf-8')}"
     timeout = seconds(os.environ.get("CREW_TIMEOUT", "45m"))
 
@@ -366,10 +410,6 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
             "title": brief.strip().splitlines()[0][:120] if brief.strip() else role}
 
     # Best-effort Run Ledger tracking (SQLite errors must never crash a worker)
-    slot_label = f"{role}-{slot}"
-    run_id, task_id = run_ledger.infer_run_and_task(
-        brief, role, cwd, slot_label, os.environ.get("CREW_RUN_ID")
-    )
     cwd_path = Path(cwd)
     if cwd_path.parent.name == ".orch-worktrees":
         repo_path = str(cwd_path.parent.parent)
@@ -1065,6 +1105,20 @@ def run_subcommand(cmd, argv):
     return handlers[cmd](argv)
 
 
+def _check_worker_cwd():
+    cwd = Path.cwd().resolve(strict=True)
+    protected_dirs = (
+        ("RUNS", RUNS),
+        ("ledger", run_ledger.resolve_ledger_db_path().parent),
+        ("trust store", worktree_ops.resolve_trust_store_path().parent),
+    )
+    for label, directory in protected_dirs:
+        resolved = directory.resolve()
+        ancestor = Path(*resolved.parts[:len(cwd.parts)])
+        if _same_location(ancestor, cwd):
+            raise ValueError(f"working directory is or contains the {label} directory: {resolved}")
+
+
 def main():
     if os.environ.get("CREW_WORKER"):
         sys.exit("crew: refusing recursive call from inside a crew worker (CREW_WORKER=1)")
@@ -1075,6 +1129,11 @@ def main():
     pairs = list(zip(args[::2], args[1::2]))
     if not args or len(args) % 2 or any(role not in all_workers for role, _ in pairs):
         usage(all_workers, all_chains)
+    try:
+        _check_worker_cwd()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"crew: refusing to run workers: {exc}", file=sys.stderr)
+        sys.exit(2)
     RUNS.mkdir(parents=True, exist_ok=True)
     codes = []
     total = len(pairs)

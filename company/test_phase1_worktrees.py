@@ -40,10 +40,11 @@ def _init_git_repo(repo: Path, branch: str = "main") -> Path:
     return repo
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
         cwd=repo,
+        env=env,
         capture_output=True,
         text=True,
         check=True,
@@ -61,6 +62,8 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
             {
                 "CREW_TRUSTED_HOOKS_PATH": str(self.trust_store),
                 "CREW_RUNS_DIR": str(self.tmp / "runs"),
+                "CREW_LEDGER_DB": str(self.tmp / "runs" / "ledger.sqlite"),
+                "CREW_WORKER": "0",
             },
         )
         self.env_guard.start()
@@ -601,11 +604,21 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         archive_marker = self.tmp / "archive_out.txt"
         archive_script = f'env > "{archive_marker}"'
 
+        (self.repo / ".gitignore").write_text(
+            "/env_dump.txt\n/ctx.txt\n/seed.txt\n/artifacts/cache/\n", encoding="utf-8",
+        )
+        (self.repo / ".worktreeinclude").write_text("seed.txt\n", encoding="utf-8")
+        (self.repo / "seed.txt").write_text("seed data\n", encoding="utf-8")
+        (self.repo / "artifacts" / "cache").mkdir(parents=True)
         (self.repo / ".agent-company.json").write_text(
-            json.dumps({"version": 1, "scripts": {"setup": setup_script, "archive": archive_script}}),
+            json.dumps({
+                "version": 1,
+                "scripts": {"setup": setup_script, "archive": archive_script},
+                "worktree": {"shared_directories": ["artifacts/cache"]},
+            }),
             encoding="utf-8",
         )
-        _git(self.repo, "add", ".agent-company.json")
+        _git(self.repo, "add", ".agent-company.json", ".gitignore", ".worktreeinclude")
         _git(self.repo, "commit", "-q", "-m", "hooks on main")
 
         # 1. Default setup_policy="skip" never runs hook
@@ -669,7 +682,10 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         )
         self.assertEqual(r_trusted["status"], "success", r_trusted)
         self.assertEqual(r_trusted["setup_status"], "ok", r_trusted)
-        self.assertTrue((Path(r_trusted["worktree_path"]) / "env_dump.txt").exists())
+        wt_trusted = Path(r_trusted["worktree_path"])
+        self.assertTrue((wt_trusted / "env_dump.txt").exists())
+        self.assertTrue((wt_trusted / "artifacts" / "cache").is_symlink())
+        self.assertEqual((wt_trusted / "seed.txt").read_text(encoding="utf-8"), "seed data\n")
 
         # 5. Feature branch altering scripts.setup -> skipped_trust_mismatch
         tampered_setup = "echo TAMPERED > pwned.txt"
@@ -727,6 +743,7 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         self.assertEqual(c_skip_arch["archive_status"], "skipped")
         self.assertFalse(archive_marker.exists())
 
+        worktree_ops.trust_hook(self.repo, "archive", archive_script, trust_store_path=self.trust_store)
         with mock.patch.dict(os.environ, secret_vars):
             c_run_arch = tools.cleanup_task_worktree(
                 "P1-HOOK-TRUSTED",
@@ -743,9 +760,10 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         scan_parent = self.tmp / "multi_repos"
         repo_a = _init_git_repo(scan_parent / "repo_a")
         repo_b = _init_git_repo(scan_parent / "repo_b")
+        old_commit_env = {**os.environ, "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
         (repo_a / ".gitignore").write_text(".cache\n", encoding="utf-8")
         _git(repo_a, "add", ".gitignore")
-        _git(repo_a, "commit", "-q", "-m", "ig")
+        _git(repo_a, "commit", "-q", "-m", "ig", env=old_commit_env)
         (repo_a / ".cache").mkdir()
         (repo_a / ".cache" / "keep.txt").write_text("KEEP_PRIMARY_CACHE\n", encoding="utf-8")
         (repo_a / ".agent-company.json").write_text(
@@ -753,7 +771,7 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
             encoding="utf-8",
         )
         _git(repo_a, "add", ".agent-company.json")
-        _git(repo_a, "commit", "-q", "-m", "shared")
+        _git(repo_a, "commit", "-q", "-m", "shared", env=old_commit_env)
 
         # Create worktrees via facade
         r_clean = tools.create_task_worktree("T-CLEAN", repo_path=str(repo_a))
@@ -788,15 +806,13 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         ext_big.write_bytes(b"E" * 131_072)
         (wt_clean / "ext_sym.bin").symlink_to(ext_big)
 
-        # Clean disk baseline excluding hardlinked duplicates (keep README + .git + .agent-company + .gitignore + 1 blob)
-        # Note: blob is untracked so T-CLEAN would look dirty if untracked! Commit blob in T-CLEAN? No, wait:
-        # if blob is untracked in T-CLEAN, T-CLEAN becomes dirty! Let's put hardlinks in T-ORPHAN-UNREG AND commit in T-CLEAN!
         _git(wt_clean, "add", "blob.bin", "blob_hl_0.bin", "blob_hl_1.bin", "blob_hl_2.bin", "blob_hl_3.bin", "ext_sym.bin")
-        _git(wt_clean, "commit", "-q", "-m", "commit hardlinks")
+        _git(wt_clean, "commit", "-q", "-m", "commit hardlinks", env=old_commit_env)
         # Ignore node_modules in T-CLEAN so T-CLEAN stays clean!
         (wt_clean / ".gitignore").write_text(".cache\nnode_modules\n", encoding="utf-8")
         _git(wt_clean, "add", ".gitignore")
-        _git(wt_clean, "commit", "-q", "-m", "ignore node_modules")
+        _git(wt_clean, "commit", "-q", "-m", "ignore node_modules", env=old_commit_env)
+        _git(repo_a, "merge", "--ff-only", "orch/T-CLEAN")
         # Re-measure T-CLEAN with hardlink vs without extra hardlinks
         single_only_wt = self.tmp / "single_only"
         single_only_wt.mkdir()
@@ -863,6 +879,7 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         self.assertFalse(by_id["T-ORPHAN-UNREG"]["registered"])
         self.assertTrue(by_id["T-NOMETA"]["orphan"])
         self.assertFalse(by_id["T-NOMETA"]["registered"])
+        self.assertGreater(by_id["T-NOMETA"]["unmerged_commits"], 0)
         self.assertTrue(by_id["T-PRUNABLE"]["orphan"])
         self.assertTrue(by_id["T-PRUNABLE"]["prunable"])
         self.assertFalse(by_id["T-PRUNABLE"]["exists"])
@@ -899,11 +916,11 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         )
         self.assertEqual(
             {r["task_id"] for r in reclaim_1["reclaimed"]},
-            {"T-CLEAN", "T-ORPHAN-UNREG", "T-NOMETA", "T-PRUNABLE"},
+            {"T-CLEAN", "T-ORPHAN-UNREG", "T-PRUNABLE"},
         )
         self.assertFalse(wt_clean.exists())
         self.assertFalse(wt_unreg.exists())
-        self.assertFalse(wt_nometa.exists())
+        self.assertTrue(wt_nometa.exists())
         self.assertFalse((repo_a / ".git" / "worktrees" / "T-PRUNABLE").exists())
         # Dirty, recent, active, symlink, and primary checkout must all survive
         self.assertTrue(wt_dirty_mod.exists())
@@ -916,6 +933,7 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         self.assertEqual((repo_a / "README.md").read_text(encoding="utf-8"), "# Phase 1 Test Repo\n")
 
         skipped_reasons = {s["task_id"]: s["reason"] for s in reclaim_1["skipped"]}
+        self.assertEqual(skipped_reasons["T-NOMETA"], "unmerged_commits")
         self.assertEqual(skipped_reasons["T-DIRTY-MOD"], "dirty")
         self.assertEqual(skipped_reasons["T-DIRTY-UNTRACKED"] if "T-DIRTY-UNTRACKED" in skipped_reasons else skipped_reasons["T-DIRTY-UNTR"], "dirty")
         self.assertEqual(skipped_reasons["T-RECENT"], "too_recent")
@@ -1064,7 +1082,7 @@ class Phase1WorktreesTestSuite(unittest.TestCase):
         )
         self.assertEqual(
             mcp_tools["reclaim_task_worktrees"],
-            ["dry_run", "include_dirty", "max_age_hours", "repo_path", "task_ids"],
+            ["dry_run", "include_dirty", "include_unmerged", "max_age_hours", "repo_path", "task_ids"],
         )
 
     def test_07_shared_directory_trailing_slash_gitignore_keeps_worktree_clean(self) -> None:

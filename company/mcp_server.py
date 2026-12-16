@@ -15,8 +15,8 @@ VALID_PROFILES = frozenset({"dispatcher", "worker"})
 
 
 def resolve_profile(profile: str | None = None) -> str:
-    """Resolve effective MCP profile (`dispatcher` or `worker`), forcing `worker` when CREW_WORKER=1."""
-    if os.environ.get("CREW_WORKER") == "1":
+    """Resolve the MCP profile, forcing `worker` when the worker flag is enabled."""
+    if tools.is_worker_env():
         return "worker"
     if profile is not None:
         clean = str(profile).strip().lower()
@@ -122,25 +122,6 @@ def get_engine_health(
     )
 
 
-def _worker_run_engineering_gate(
-    test_command: str,
-    worktree_path: str = ".",
-    run_static_gates: bool = True,
-    write_log_to_runs: bool = False,
-) -> dict[str, Any]:
-    """Execute unit tests, linter, security audit, and static gates (untrusted repo commands disabled)."""
-    return tools.run_engineering_gate(
-        test_command=test_command,
-        worktree_path=worktree_path,
-        run_static_gates=run_static_gates,
-        write_log_to_runs=write_log_to_runs,
-        allow_repo_gate_commands=False,
-    )
-
-
-_worker_run_engineering_gate.__name__ = "run_engineering_gate"
-
-
 def _worker_list_task_worktrees(
     repo_path: str = ".",
 ) -> dict[str, Any]:
@@ -157,8 +138,6 @@ _worker_list_task_worktrees.__name__ = "list_task_worktrees"
 
 _WORKER_SAFE_MCP_TOOLS = (
     tools.verify_git_scope,
-    _worker_run_engineering_gate,
-    tools.run_marketing_gate,
     tools.validate_handoff_manifest,
     check_memory_hygiene,
     tools.quote_untrusted_text,
@@ -194,7 +173,7 @@ _DISPATCHER_MCP_TOOLS = (
 def build_server(profile: str = "dispatcher") -> MCPServer:
     """Build an MCPServer exposing tools allowed for `profile` (`dispatcher` or `worker`).
 
-    Automatically forces `worker` profile when `CREW_WORKER=1` is set in the environment.
+    A nonempty `CREW_WORKER` value other than `0` forces the `worker` profile.
     """
     effective_profile = resolve_profile(profile)
     srv = MCPServer("company-tools")
@@ -215,7 +194,8 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help=(
             "MCP tool exposure profile ('dispatcher' or 'worker'; "
-            "defaults to CREW_MCP_PROFILE or 'dispatcher', forced to 'worker' when CREW_WORKER=1)."
+            "defaults to CREW_MCP_PROFILE or 'dispatcher'; any nonempty CREW_WORKER value "
+            "other than '0' forces 'worker')."
         ),
     )
     ns = parser.parse_args(argv)

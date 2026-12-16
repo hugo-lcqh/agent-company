@@ -122,6 +122,7 @@ class MemoryGuardTestSuite(unittest.TestCase):
     def test_hygiene_moretech_hotline_allowlist_and_other_vn_phones_blocked(self) -> None:
         allowed_samples = [
             "Hotline MORETECH: 0395656909",
+            "Hotline MORETECH: ０ ３ ９ ５ ６ ５ ６ ９ ０ ９",
             "Liên hệ Zalo: 0395.656.909",
             "Hỗ trợ 0395-656-909 hoặc 0395 656 909",
             "Số quốc tế: +84395656909 / 84395656909 / (+84) 395.656.909",

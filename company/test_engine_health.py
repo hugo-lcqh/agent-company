@@ -27,6 +27,11 @@ class EngineHealthTestSuite(unittest.TestCase):
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(os.path.realpath(self.tmp_obj.name))
         self.db_path = self.tmp / "runs" / "ledger.sqlite"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CREW_RUNS_DIR": str(self.db_path.parent),
+            "CREW_LEDGER_DB": str(self.db_path),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.db_path.parent / "trusted_hooks.json"),
+        }))
         self.cooldowns_path = self.tmp / "runs" / "cooldowns.json"
         self.chains_path = self.tmp / "company" / "chains.json"
         self.chains_local_path = self.tmp / "company" / "chains.local.json"
@@ -153,6 +158,19 @@ class EngineHealthTestSuite(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             engine_health.parse_duration_seconds("not-a-duration")
+
+    def test_cooldown_policy_limits_classification_to_the_error_tail(self) -> None:
+        earlier_output = "command output: account suspended, 429\n" + "normal output\n" * 19
+        parse_policy = engine_health.parse_cooldown_policy
+        self.assertEqual(parse_policy(earlier_output + "SyntaxError\n"), ("failed", 0))
+        self.assertEqual(parse_policy("HTTP 429 " + "x" * 2000 + " SyntaxError"), ("failed", 0))
+        self.assertEqual(
+            parse_policy(
+                "Resets in 4h\n" + earlier_output + "HTTP 429\n" + " \n" * 30,
+                default_cooldown="15m",
+            ),
+            ("quota_exceeded", 900),
+        )
 
     # --- 2. Cold start without existing DB or cooldowns ---
 

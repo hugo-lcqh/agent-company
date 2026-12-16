@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import math
 import os
@@ -31,6 +32,11 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+
+if __package__:
+    from . import secret_patterns
+else:
+    import secret_patterns
 
 CURRENT_SCHEMA_VERSION = 1
 
@@ -78,79 +84,7 @@ VALID_GATE_SOURCES = frozenset(
 VALID_GATE_STATUSES = frozenset({"pending", "approved", "rejected", "resolved", "expired"})
 VALID_GATE_RESOLUTIONS = frozenset({"approved", "rejected", "resolved", "expired"})
 
-PUBLIC_MORETECH_HOTLINES = frozenset({"0395656909", "84395656909"})
-
-_ALLOWED_EMAIL_DOMAINS = frozenset(
-    {
-        "example.com",
-        "example.org",
-        "example.net",
-        "localhost",
-        "invalid",
-        "test.local",
-    }
-)
-_NOREPLY_LOCAL_PREFIXES = ("noreply", "no-reply", "donotreply", "do-not-reply")
-
-# --- PII & Secret detection patterns (strictly linear / atomic, ReDoS-safe) ---
-
-_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_-]+)?\]")
-
-_VN_PHONE_RE = re.compile(
-    r"(?<!\d)(?:\(\+?84\)[.\-\s]{0,3}|\+?84[.\-\s]{0,3}|0)(?:3|5|7|8|9)(?:(?>[.\-\s]{0,2})\d){8}(?!\d)"
-)
-
-_ZALO_UID_FWD_RE = re.compile(
-    r"(?i)"
-    r"(\b(?:zalo(?:[\s_-]{1,2}(?:uid|id))?|uid|user[\s_-]?id|userId|"
-    r"khach(?:[\s_-]{1,2}hang)?|khách(?:[\s_-]{1,2}hàng)?|"
-    r"customer(?:[\s_-]?id)?|recipient(?:[\s_-]?id)?|"
-    r"owner[\s_-]?uid|to[\s_-]?uid|globalId|id)"
-    r"(?>[\"']?[ \t]{0,4}[:=\-#]?[ \t]{0,4}[\"'\(\[]?[ \t]{0,4}))"
-    r"(\d{15,20})(?!\d)"
-)
-
-_ZALO_UID_REV_RE = re.compile(
-    r"(?i)(?<!\d)(\d{15,20})"
-    r"((?>[ \t]{0,4}[\(\[]?[ \t]{0,4})(?:zalo|uid|user[\s_-]?id|khach|khách|customer|recipient)\b)"
-)
-
-_ZALO_UID_JSON_RE = re.compile(
-    r"(?i)([\"'](?:uid|userId|user_id|zalo_uid|zaloId|customer_id|recipient_id|globalId)[\"']"
-    r"(?>[ \t]{0,4}:[ \t]{0,4}[\"']?))(\d{15,20})([\"']?)"
-)
-
-_EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+))(?![A-Za-z0-9._%+-])"
-)
-
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,65536}?"
-    r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)"
-)
-_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
-
-_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "api_key_sk",
-        re.compile(r"(?:sk-(?:proj|ant|live|test)-(?>[A-Za-z0-9_-]{16,})|\bsk-(?>[A-Za-z0-9_-]{16,}))\b"),
-    ),
-    ("api_key_google", re.compile(r"\bAIza(?>[0-9A-Za-z_-]{30,})\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_(?>[A-Za-z0-9]{20,})\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_(?>[A-Za-z0-9_]{20,})\b")),
-    ("slack_token", re.compile(r"\bxox[baprs]-(?>[A-Za-z0-9-]{10,})\b")),
-)
-
-_BEARER_RE = re.compile(
-    r"(?i)(\bBearer(?>[ \t]{1,4}))(\[REDACTED(?>[^\s\"';,}\r\n]*)|(?>[A-Za-z0-9._~+/=-]{16,}))"
-)
-
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)"
-    r"((?<![A-Z0-9_-])[A-Z0-9_-]{0,64}(?:API[-_]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[-_]?KEY)"
-    r"[\"']?(?>[ \t]{0,4}[:=][ \t]{0,4}))"
-    r"(?:\"((?>[^\"\r\n]{6,}))\"|'((?>[^'\r\n]{6,}))'|(\[REDACTED(?>[^\s\"';,}\r\n]*)|(?>[^\s\"';,}\])\r\n]{6,})))"
-)
+PUBLIC_MORETECH_HOTLINES = secret_patterns.PUBLIC_MORETECH_HOTLINES
 
 _MACOS_SYSTEM_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _RUNS_DIR_OWNED_NAMES = frozenset(
@@ -170,39 +104,6 @@ _SPEC_SLUG_RE = re.compile(r"company-runs/([A-Za-z0-9._-]+)/[^/\s)\"']+\.md", re
 _TASK_ID_RE = re.compile(
     r"(?:^|[\s(\[])(?:task_id\s*[:=]\s*|Task\s*:?\s+)([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b",
     re.IGNORECASE,
-)
-_TASK_STOPWORDS = frozenset(
-    {
-        "a",
-        "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "by",
-        "description",
-        "details",
-        "for",
-        "from",
-        "in",
-        "is",
-        "it",
-        "list",
-        "of",
-        "on",
-        "or",
-        "overview",
-        "should",
-        "summary",
-        "that",
-        "the",
-        "this",
-        "to",
-        "was",
-        "will",
-        "with",
-    }
 )
 _SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -320,102 +221,16 @@ def resolve_ledger_db_path(db_path: str | Path | None = None) -> Path:
     return DEFAULT_RUNS_DIR.expanduser() / DEFAULT_LEDGER_FILENAME
 
 
-def _normalize_phone_digits(raw: str) -> str:
-    return re.sub(r"\D", "", raw)
-
-
-def _is_allowed_email(email: str, domain: str) -> bool:
-    local, _, _ = email.partition("@")
-    local_low = local.lower()
-    domain_low = domain.lower()
-    if domain_low in _ALLOWED_EMAIL_DOMAINS:
-        return True
-    if domain_low.endswith((".example.com", ".example.org", ".example.net", ".example", ".invalid")):
-        return True
-    if any(local_low.startswith(prefix) for prefix in _NOREPLY_LOCAL_PREFIXES):
-        return True
-    if "noreply" in domain_low.split("."):
-        return True
-    return False
-
-
-def _is_redacted_placeholder(value: str) -> bool:
-    return bool(_REDACTED_PLACEHOLDER_RE.fullmatch(value.strip()))
-
-
-def _extract_secret_assign_value(match: re.Match[str]) -> tuple[str, str]:
-    """Return `(value, quote_char)` from a `_SECRET_ASSIGN_RE` match."""
-    if match.group(2) is not None:
-        return match.group(2), '"'
-    if match.group(3) is not None:
-        return match.group(3), "'"
-    return match.group(4) or "", ""
-
-
 def find_pii_or_secret_violations(
     text: str,
     *,
     allowlisted_phones: frozenset[str] | set[str] | None = None,
 ) -> list[str]:
     """Return deduplicated violation categories found in `text` (never echoing raw secrets/PII)."""
-    if not isinstance(text, str) or not text:
-        return []
-
-    allowed_digits = (
-        frozenset(_normalize_phone_digits(p) for p in allowlisted_phones)
-        if allowlisted_phones
-        else frozenset()
+    matches = secret_patterns.iter_secret_matches(
+        text, code_context=False, allowlisted_phones=allowlisted_phones or frozenset()
     )
-    found: list[str] = []
-
-    def _add(code: str) -> None:
-        if code not in found:
-            found.append(code)
-
-    # 1. Vietnamese personal phone numbers
-    for match in _VN_PHONE_RE.finditer(text):
-        digits = _normalize_phone_digits(match.group(0))
-        if digits not in allowed_digits:
-            _add("vn_phone")
-            break
-
-    # 2. Zalo customer UIDs (15-20 digits with UID/Zalo/customer context or JSON keys)
-    if (
-        _ZALO_UID_JSON_RE.search(text)
-        or _ZALO_UID_FWD_RE.search(text)
-        or _ZALO_UID_REV_RE.search(text)
-    ):
-        _add("zalo_uid")
-
-    # 3. Personal email addresses (excluding example/noreply)
-    for match in _EMAIL_RE.finditer(text):
-        if not _is_allowed_email(match.group(1), match.group(2)):
-            _add("personal_email")
-            break
-
-    # 4. Private keys (PEM)
-    if _PEM_HEADER_RE.search(text):
-        _add("private_key")
-
-    # 5. API keys & provider tokens
-    for code, pattern in _TOKEN_PATTERNS:
-        if pattern.search(text):
-            _add(code)
-
-    # 6. Bearer tokens
-    for match in _BEARER_RE.finditer(text):
-        if not _is_redacted_placeholder(match.group(2)):
-            _add("bearer_token")
-            break
-
-    # 7. Secret environment / config / JSON / header assignments
-    for match in _SECRET_ASSIGN_RE.finditer(text):
-        val, _ = _extract_secret_assign_value(match)
-        if val and not _is_redacted_placeholder(val):
-            _add("secret_assignment")
-            break
-
-    return found
+    return list(dict.fromkeys(match.code for match in matches))
 
 
 def sanitize_error_excerpt(text: str | None, max_len: int = DEFAULT_ERROR_EXCERPT_MAX_LEN) -> str:
@@ -427,44 +242,8 @@ def sanitize_error_excerpt(text: str | None, max_len: int = DEFAULT_ERROR_EXCERP
 
     cleaned = str(text).replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
 
-    # Redact PEM private key blocks first (multi-line)
-    cleaned = _PEM_BLOCK_RE.sub("[REDACTED:private_key]", cleaned)
-
-    # Redact provider tokens
-    for code, pattern in _TOKEN_PATTERNS:
-        cleaned = pattern.sub(f"[REDACTED:{code}]", cleaned)
-
-    # Redact Bearer tokens
-    cleaned = _BEARER_RE.sub(
-        lambda m: m.group(0)
-        if _is_redacted_placeholder(m.group(2))
-        else f"{m.group(1)}[REDACTED:bearer_token]",
-        cleaned,
-    )
-
-    # Redact secret assignments (preserve variable/key name and surrounding quotes)
-    def _redact_secret_assign(match: re.Match[str]) -> str:
-        val, quote = _extract_secret_assign_value(match)
-        if _is_redacted_placeholder(val):
-            return match.group(0)
-        return f"{match.group(1)}{quote}[REDACTED:secret]{quote}"
-
-    cleaned = _SECRET_ASSIGN_RE.sub(_redact_secret_assign, cleaned)
-
-    # Redact Zalo UIDs in JSON, forward, and reverse contexts
-    cleaned = _ZALO_UID_JSON_RE.sub(r"\1[REDACTED:zalo_uid]\3", cleaned)
-    cleaned = _ZALO_UID_FWD_RE.sub(r"\1[REDACTED:zalo_uid]", cleaned)
-    cleaned = _ZALO_UID_REV_RE.sub(r"[REDACTED:zalo_uid]\2", cleaned)
-
-    # Redact personal emails (preserve example/noreply)
-    cleaned = _EMAIL_RE.sub(
-        lambda m: m.group(0) if _is_allowed_email(m.group(1), m.group(2)) else "[REDACTED:email]",
-        cleaned,
-    )
-
-    # Redact Vietnamese personal mobile phone numbers
-    cleaned = _VN_PHONE_RE.sub("[REDACTED:vn_phone]", cleaned)
-
+    matches = list(secret_patterns.iter_secret_matches(cleaned, code_context=False))
+    cleaned = secret_patterns.redact_matches(cleaned, matches, labeled=True)
     cleaned = cleaned.strip()
     if len(cleaned) <= max_len:
         return cleaned
@@ -533,25 +312,27 @@ def infer_run_and_task(
             run_id = _sanitize_slug(spec_match.group(1), fallback="run")
 
     if not run_id:
-        cwd_path = Path(cwd).expanduser() if cwd else Path.cwd()
-        # If cwd is a worktree under `.orch-worktrees/<task_id>`, use the parent repo name.
-        if cwd_path.parent.name == ".orch-worktrees" and cwd_path.parent.parent.name:
-            repo_name = cwd_path.parent.parent.name
-        else:
-            repo_name = cwd_path.name or "workspace"
-        run_id = f"repo:{_sanitize_slug(repo_name, fallback='workspace')}"
+        repo_path = Path(cwd).expanduser() if cwd else Path.cwd()
+        repo_path = Path(os.path.realpath(repo_path))
+        # Worktrees of the same repo share a run identity.
+        if repo_path.parent.name == ".orch-worktrees":
+            repo_path = repo_path.parent.parent
+        repo_digest = hashlib.sha1(os.fsencode(repo_path)).hexdigest()[:6]
+        run_id = f"repo:{_sanitize_slug(repo_path.name)}-{repo_digest}"
 
     # 2. Infer task_id
     task_id = ""
     if brief:
         for match in _TASK_ID_RE.finditer(brief):
             candidate = match.group(1).strip(".,;:")
-            if candidate and candidate.lower() not in _TASK_STOPWORDS:
+            if candidate.isupper() or any(char.isdigit() for char in candidate):
                 task_id = candidate
                 break
 
     if not task_id:
-        task_id = (slot or "").strip() or (role or "").strip() or "task"
+        slot_label = (slot or "").strip() or (role or "").strip() or "task"
+        brief_digest = hashlib.sha1((brief or "").strip().encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
+        task_id = f"{slot_label}-{brief_digest}"
 
     return run_id, task_id
 
@@ -1225,6 +1006,8 @@ class RunLedger:
 
             now = time.time()
             new_fail_count = int(existing["fail_count"]) + (1 if increment_fail else 0)
+            if status == "completed":
+                new_fail_count = 0
             new_summary = sanitized_summary if sanitized_summary is not None else existing["summary"]
             new_manifest = manifest_str if manifest_str is not None else existing["manifest_path"]
             completed_at = now if status in ("completed", "failed") else None

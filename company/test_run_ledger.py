@@ -7,6 +7,7 @@ Run with either:
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import os
 import sqlite3
@@ -31,6 +32,11 @@ class RunLedgerTestSuite(unittest.TestCase):
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(os.path.realpath(self.tmp_obj.name))
         self.db_path = self.tmp / "runs" / "ledger.sqlite"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CREW_RUNS_DIR": str(self.db_path.parent),
+            "CREW_LEDGER_DB": str(self.db_path),
+            "CREW_TRUSTED_HOOKS_PATH": str(self.db_path.parent / "trusted_hooks.json"),
+        }))
 
     def tearDown(self) -> None:
         self.tmp_obj.cleanup()
@@ -397,6 +403,21 @@ class RunLedgerTestSuite(unittest.TestCase):
         self.assertNotIn("sk-proj-1234", sanitized_boundary)
         self.assertEqual(run_ledger.find_pii_or_secret_violations(sanitized_boundary), [])
 
+    def test_sanitize_preserves_original_text_around_normalized_phone_and_scalar(self) -> None:
+        text = (
+            "ﬁnance cafe\u0301 ０９１２３４５６７８\n"
+            "api_key: |\n  synthetic-line-one\n  synthetic-line-two\n"
+            "service: demo\n"
+            "endpoint=postgres://demo:synthetic-pass@db.internal:5432/app"
+        )
+        sanitized = run_ledger.sanitize_error_excerpt(text)
+        self.assertIn("ﬁnance cafe\u0301 [REDACTED:vn_phone]", sanitized)
+        self.assertIn("service: demo", sanitized)
+        self.assertIn("@db.internal:5432/app", sanitized)
+        for raw in ("０９１２３４５６７８", "synthetic-line", "synthetic-pass"):
+            self.assertNotIn(raw, sanitized)
+        self.assertEqual(run_ledger.find_pii_or_secret_violations(sanitized), [])
+
     # --- 3. Full Run / Task / Attempt Lifecycle ---
 
     def test_run_task_attempt_lifecycle_and_fail_count(self) -> None:
@@ -448,7 +469,7 @@ class RunLedgerTestSuite(unittest.TestCase):
             manifest_path="/tmp/manifest.json",
             increment_fail=False,
         )
-        self.assertEqual(t_ok["fail_count"], 1)
+        self.assertEqual(t_ok["fail_count"], 0)
         self.assertEqual(t_ok["status"], "completed")
         self.assertEqual(t_ok["run_status"], "completed")
         self.assertIsNotNone(t_ok["completed_at"])
@@ -462,6 +483,10 @@ class RunLedgerTestSuite(unittest.TestCase):
         self.assertEqual(len(all_attempts), 2)
         self.assertEqual(len(ledger.list_attempts(window_hours=24.0, engine="codex")), 1)
         self.assertEqual(len(ledger.list_attempts(window_hours=24.0, model="gemini-3.1-pro")), 1)
+
+        ledger.record_task_start("run-alpha", "P2-T1", "coder")
+        failed_again = ledger.record_task_finish("run-alpha", "P2-T1", "failed", increment_fail=True)
+        self.assertEqual(failed_again["fail_count"], 1)
 
     # --- 4. Decision Gates, Deduplication & First-Answer-Wins ---
 
@@ -689,27 +714,21 @@ class RunLedgerTestSuite(unittest.TestCase):
         )
         self.assertEqual((r, t), ("agent-company-orca-upgrade", "P2-T3"))
 
-        # 3. Fallback to repo:<slug>, unwrapping .orch-worktrees/<id>
+        # 3. Hash the primary repo path, unwrapping .orch-worktrees/<id>
+        brief = "Refactor authentication middleware"
+        primary_repo = self.tmp / "my-app"
         r, t = run_ledger.infer_run_and_task(
-            "Refactor authentication middleware",
+            brief,
             role="coder",
-            cwd="/Users/dev/my-app/.orch-worktrees/T9",
+            cwd=str(primary_repo / ".orch-worktrees" / "T9"),
             slot="coder-2",
             env_run_id="",
         )
-        self.assertEqual((r, t), ("repo:my-app", "coder-2"))
+        repo_hash = hashlib.sha1(os.fsencode(primary_repo)).hexdigest()[:6]
+        brief_hash = hashlib.sha1(brief.encode()).hexdigest()[:8]
+        self.assertEqual((r, t), (f"repo:my-app-{repo_hash}", f"coder-2-{brief_hash}"))
 
-        # 4. Stopword prose after "Task" falls back to slot
-        r, t = run_ledger.infer_run_and_task(
-            "Task is to clean up unused imports",
-            role="reviewer",
-            cwd="/Users/dev/demo-repo",
-            slot="reviewer-1",
-            env_run_id="",
-        )
-        self.assertEqual((r, t), ("repo:demo-repo", "reviewer-1"))
-
-        # 5. CREW_RUN_ID env var used when env_run_id is None
+        # 4. CREW_RUN_ID env var used when env_run_id is None
         with mock.patch.dict(os.environ, {"CREW_RUN_ID": "env-run-99"}, clear=False):
             r, t = run_ledger.infer_run_and_task(
                 "task_id=T7 build tests",
@@ -718,6 +737,40 @@ class RunLedgerTestSuite(unittest.TestCase):
                 slot="qa-1",
             )
         self.assertEqual((r, t), ("env-run-99", "T7"))
+
+    def test_fallback_run_and_task_ids_distinguish_repo_paths_and_briefs(self) -> None:
+        briefs = (
+            "This task requires approval",
+            "Task is to clean up unused imports",
+            "Refactor the parser",
+            "Add coverage for config",
+        )
+        infer = run_ledger.infer_run_and_task
+        ids = {infer(brief, "coder", "/a/app", "coder-0", "")[1] for brief in briefs}
+        self.assertEqual(len(ids), 4)
+        for brief in briefs:
+            _, task_id = infer(brief, "coder", "/a/app", "coder-0", "")
+            self.assertRegex(task_id, r"^coder-0-[a-f0-9]{8}$")
+            self.assertEqual(infer(f"\n {brief}  ", "coder", "/a/app", "coder-0", "")[1], task_id)
+        self.assertNotEqual(
+            infer(briefs[0], "coder", "/a/app", "coder-0", "")[0],
+            infer(briefs[0], "coder", "/b/app", "coder-0", "")[0],
+        )
+        for brief, expected in (("Task PLAN", "PLAN"), ("task_id: abc-1", "abc-1")):
+            self.assertEqual(infer(brief, "coder", "/a/app", "coder-0", "")[1], expected)
+
+    def test_fallback_run_id_uses_the_primary_repo_for_a_worktree_symlink(self) -> None:
+        repo = self.tmp / "app"
+        worktree = repo / ".orch-worktrees" / "T1"
+        worktree.mkdir(parents=True)
+        alias = self.tmp / "linked-worktree"
+        alias.symlink_to(worktree, target_is_directory=True)
+        digest = hashlib.sha1(os.fsencode(repo)).hexdigest()[:6]
+
+        run_id, _ = run_ledger.infer_run_and_task("Tighten tests", "coder", str(alias), "coder-0", "")
+        direct_run_id, _ = run_ledger.infer_run_and_task("Tighten tests", "coder", str(worktree), "coder-0", "")
+        self.assertEqual(run_id, f"repo:app-{digest}")
+        self.assertEqual(run_id, direct_run_id)
 
     # --- 6. Concurrency Stress Tests (>= 8 threads, WAL + BEGIN IMMEDIATE) ---
 
