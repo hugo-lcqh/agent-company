@@ -25,7 +25,7 @@ Công cụ công ty: dùng MCP `company-tools` nếu có; không có MCP thì g�
    - `completed`, `manifest=ok` và khớp git → chạy task kế tiếp.
    - `partial`/`failed` → gọi lại cùng vai với brief sửa lỗi cụ thể (trích risks/next_action). Hỏng lần hai → gọi `debugger` tìm nguyên nhân gốc, rồi giao lại hoặc nhờ architect chia lại; chỉ tự đào sâu khi vẫn không được.
    - `blocked` hoặc `requires_decision: true` → hỏi người dùng.
-5. **Cổng chất lượng:** khi có code đổi, luôn chạy task `qa` rồi `security_reviewer`; thay đổi ảnh hưởng README/docs/cách cài đặt thì thêm task `docs_writer`. Sau đó tự chạy `run_engineering_gate` với lệnh test của plan và `git diff --stat`; chỉ đọc log khi fail.
+5. **Cổng chất lượng:** khi có code đổi, luôn chạy task `qa` rồi `security_reviewer`; thay đổi ảnh hưởng README/docs/cách cài đặt thì thêm task `docs_writer`. Sau đó tự chạy `run_engineering_gate` với lệnh test của plan và `git diff --stat`; chỉ đọc log khi fail. Nếu `qa` hoặc `security_reviewer` chưa đạt đủ 3 vòng liên tiếp, `crew` tự dừng trước khi gọi engine và mở một mục chờ; không tự chốt mục đó, phải báo người dùng.
 6. **Giao diện:** qa chạy test E2E headless nếu repo có sẵn. Chỉ mở trình duyệt của dispatcher để xem tận mắt khi thay đổi UI quan trọng hoặc người dùng yêu cầu.
 7. **Báo cáo:** tóm tắt, file đổi, test, rủi ro, việc chờ quyết định. Không commit/push trừ khi người dùng yêu cầu.
 

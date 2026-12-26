@@ -80,7 +80,7 @@ try:
              ("workers.json", "chains.json", "contract.md", "dispatcher.md", "tools.py", "mcp_server.py", "schemas", "lib")]
     links.append((repo / "skills", company / "skills"))
     links += [(repo / "skills" / name, home / parent / name)
-              for parent in (".claude/skills", ".gemini/config/skills", ".codex/skills") for name in ("engineering", "marketing")]
+              for parent in (".claude/skills", ".gemini/config/skills", ".codex/skills") for name in ("engineering", "marketing", "agency")]
     links.append((repo / "bin/crew", home / ".local/bin/crew"))
     links.append((repo / "bin/9r", home / ".local/bin/9r"))  # legacy
     links.append((repo / "bin/9r-config", home / ".local/bin/9r-config"))  # legacy
@@ -114,7 +114,9 @@ try:
     # Dispatcher and worker files, only if this installer generated them.
     agents = home / ".gemini/config/agents"
     generated = [home / ".codex/crew.config.toml", home / ".codex/rules/crew.rules",
-                 agents / "crew-dispatcher/agent.md", agents / "gemini-dispatcher/agent.md"]
+                 *(agents / f"{name}/agent.md" for name in (
+                     "Jarvis", "Gem-Jarvis", "MORETECH-Jarvis", "MORETECH-Gem-Jarvis",
+                     "crew-dispatcher", "gemini-dispatcher", "moretech-dispatcher", "moretech-gemini-dispatcher"))]
     generated.extend(sorted(agents.glob("gem-*/agent.md")))
     for path in generated:
         if path.parent.is_symlink():

@@ -48,6 +48,15 @@ def load_crew_module(company_dir: Path, runs_dir: Path):
         yield module
 
 
+BUSINESS_ROLES = {"product_manager", "researcher", "sales_consultant", "customer_success", "data_analyst",
+                  "finance_analyst", "operations", "legal_privacy", "ads_strategist", "ads_analyst"}
+
+
+def native_workers(workers):
+    """Roles installed as gem-* subagents; business roles need `crew --run` isolation instead."""
+    return {role: spec for role, spec in workers.items() if role not in BUSINESS_ROLES}
+
+
 class CrewAndCompanyTestSuite(unittest.TestCase):
     def setUp(self):
         self.tmp_obj = tempfile.TemporaryDirectory()
@@ -59,10 +68,170 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
     def tearDown(self):
         self.tmp_obj.cleanup()
 
+    def test_agy_empty_response_reports_transcript_error(self):
+        logs = self.tmp / "brain" / "conv1" / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text(
+            json.dumps({"status": "DONE", "content": "read file"}) + "\n"
+            + json.dumps({"status": "ERROR", "content": "Encountered error:\npermission check failed for write_file: user denied"}) + "\n"
+            + json.dumps({"status": "CANCELED", "content": "Step was canceled"}) + "\n", encoding="utf-8")
+        out = json.dumps({"status": "SUCCESS", "response": "", "conversation_id": "conv1"})
+        done = subprocess.CompletedProcess([], 0, out, "")
+        with mock.patch.object(self.crew, "AGY_BRAIN", self.tmp / "brain"), \
+             mock.patch.object(self.crew.subprocess, "run", return_value=done):
+            manifest, error = self.crew.run_agy({"model": "m"}, "p", "s.json", str(self.tmp), [], 5)
+            self.assertIsNone(manifest)
+            self.assertIn("permission check failed for write_file: user denied", error)
+            self.assertEqual(self.crew.engine_health.parse_cooldown_policy(error)[1], 0)
+            # Unknown or unsafe conversation ids never touch the filesystem outside the brain dir.
+            self.assertEqual(self.crew._agy_last_error("../x"), "")
+            done.stdout = json.dumps({"status": "SUCCESS", "response": "not json"})
+            manifest, error = self.crew.run_agy({"model": "m"}, "p", "s.json", str(self.tmp), [], 5)
+            self.assertIsNone(manifest)
+            self.assertIn("none recorded", error)
+
+    def test_agy_last_error_hardening_and_non_object_manifest(self):
+        brain = self.tmp / "brain"
+        brain.mkdir()
+
+        def write_transcript(conv_id: str, text: str) -> Path:
+            logs = brain / conv_id / ".system_generated" / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            path = logs / "transcript.jsonl"
+            path.write_text(text, encoding="utf-8")
+            return path
+
+        long_secret = "sk-proj-" + ("FakeTokenSegment" * 30)
+        write_transcript("conv-long-secret", json.dumps({"status": "ERROR", "content": f"failed: {long_secret}"}) + "\n")
+        boundary_secret = "sk-proj-BoundarySecret1234567890abcdef"
+        write_transcript(
+            "conv-boundary-secret",
+            json.dumps({"status": "ERROR", "content": f"err {boundary_secret} " + ("z" * 385)}) + "\n",
+        )
+        write_transcript(
+            "conv-trailing-corrupt",
+            json.dumps({"status": "ERROR", "content": "kept previous error"}) + "\n"
+            + json.dumps(["not", "an", "object"]) + "\n"
+            + "123\n"
+            + "{broken json\n",
+        )
+
+        huge = write_transcript("conv-huge", "")
+        with huge.open("wb") as handle:
+            handle.seek(5 * 1024 * 1024)
+            handle.write(b"\n")
+
+        outside_file = self.tmp / "outside.jsonl"
+        outside_file.write_text(json.dumps({"status": "ERROR", "content": "outside secret"}) + "\n", encoding="utf-8")
+        link_logs = brain / "conv-file-symlink" / ".system_generated" / "logs"
+        link_logs.mkdir(parents=True)
+        (link_logs / "transcript.jsonl").symlink_to(outside_file)
+
+        outside_dir = self.tmp / "outside-conv"
+        outside_logs = outside_dir / ".system_generated" / "logs"
+        outside_logs.mkdir(parents=True)
+        (outside_logs / "transcript.jsonl").write_text(
+            json.dumps({"status": "ERROR", "content": "outside dir error"}) + "\n", encoding="utf-8"
+        )
+        (brain / "conv-dir-symlink").symlink_to(outside_dir, target_is_directory=True)
+
+        fifo_logs = brain / "conv-fifo" / ".system_generated" / "logs"
+        fifo_logs.mkdir(parents=True)
+        os.mkfifo(fifo_logs / "transcript.jsonl")
+
+        with mock.patch.object(self.crew, "AGY_BRAIN", brain):
+            long_err = self.crew._agy_last_error("conv-long-secret")
+            self.assertLessEqual(len(long_err), 400)
+            self.assertNotIn("FakeTokenSegment", long_err)
+            self.assertIn("[REDACTED", long_err)
+
+            boundary_err = self.crew._agy_last_error("conv-boundary-secret")
+            self.assertLessEqual(len(boundary_err), 400)
+            self.assertNotIn("BoundarySecret", boundary_err)
+            self.assertNotIn("1234567890abcdef", boundary_err)
+
+            self.assertEqual(self.crew._agy_last_error("conv-trailing-corrupt"), "kept previous error")
+            self.assertEqual(self.crew._agy_last_error("conv-huge"), "")
+            self.assertEqual(self.crew._agy_last_error("conv-file-symlink"), "")
+            self.assertEqual(self.crew._agy_last_error("conv-dir-symlink"), "")
+            self.assertEqual(self.crew._agy_last_error("conv-fifo"), "")
+
+            for bad_id in ("../x", "a/b", "..", ".", "conv.1", "", None, 123, ["conv-trailing-corrupt"], "-bad", "a" * 129):
+                with self.subTest(bad_id=bad_id):
+                    self.assertEqual(self.crew._agy_last_error(bad_id), "")
+
+        workers = self.crew.workers()
+        chain = {"fallback": [{"engine": "agy", "model": "first"}, {"engine": "codex", "model": "second"}]}
+        expected_manifest = {
+            "task_id": "T1", "status": "completed", "summary": "ok", "files_changed": [],
+            "tests": [], "evidence": [], "risks": [], "requires_decision": False, "next_action": "",
+        }
+        for payload in (
+            {"status": "SUCCESS", "response": "[1, 2, 3]"},
+            {"status": "SUCCESS", "structured_output": ["not-a-dict"]},
+            {"status": "SUCCESS", "response": "true"},
+        ):
+            with self.subTest(payload=payload):
+                def fake_subproc(cmd, **kwargs):
+                    if cmd[0] == "agy":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+                    Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(expected_manifest), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with mock.patch.object(self.crew.subprocess, "run", side_effect=fake_subproc), \
+                     mock.patch.object(self.crew, "git_state", return_value=None):
+                    manifest, err = self.crew.run_agy({"model": "m"}, "p", "s.json", str(self.tmp), [], 5)
+                    self.assertIsNone(manifest)
+                    self.assertIn("ended without a manifest", err)
+                    code, result = self.crew.run_task(
+                        "coder", "Task T1", {"coder": {**workers["coder"], "chain": "fallback"}},
+                        chain, explicit_run="non-obj-fallback",
+                    )
+                    self.assertEqual(code, 0, result)
+                    self.assertIn('"task_id":"T1"', result)
+                    self.assertIn("codex/second", result)
+
+    def test_run_agy_denies_global_mcp_for_all_roles(self):
+        for readonly in (False, True):
+            with self.subTest(readonly=readonly):
+                captured = {}
+
+                def fake_run(cmd, **kwargs):
+                    captured["cmd"] = cmd
+                    captured["env"] = kwargs.get("env", {})
+                    out = json.dumps({"status": "SUCCESS", "structured_output": {"task_id": "T1"}})
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+
+                with mock.patch.object(self.crew.subprocess, "run", side_effect=fake_run):
+                    manifest, error = self.crew.run_agy(
+                        {"engine": "agy", "model": "gemini-4-neon-high"},
+                        "prompt",
+                        str(COMPANY_DIR / "schemas/manifest.json"),
+                        str(self.tmp),
+                        [str(self.runs)],
+                        60,
+                        readonly=readonly,
+                    )
+                self.assertEqual(manifest, {"task_id": "T1"})
+                self.assertEqual(error, "")
+                self.assertIn("--settings", captured["cmd"])
+                settings_raw = captured["cmd"][captured["cmd"].index("--settings") + 1]
+                settings = json.loads(settings_raw)
+                self.assertEqual(settings.get("permissions", {}).get("deny"), ["mcp(*)"])
+                self.assertEqual(captured["env"].get("CREW_WORKER"), "1")
+                if readonly:
+                    self.assertNotIn("--add-dir", captured["cmd"])
+                else:
+                    self.assertIn("--add-dir", captured["cmd"])
+
     def test_workers_and_chains_configuration(self):
         workers = json.loads((COMPANY_DIR / "workers.json").read_text(encoding="utf-8"))
         chains = json.loads((COMPANY_DIR / "chains.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(workers), 14)
+        self.assertEqual(len(workers), 25)
+        expected_chains = {"strategist": "think", "qc": "review", "frontend": "code", "social_growth": "fast"}
+        for role, chain in expected_chains.items():
+            with self.subTest(role=role):
+                self.assertEqual(workers[role]["chain"], chain)
 
         for role, spec in workers.items():
             self.assertIn(spec["chain"], chains, f"{role} has unknown chain")
@@ -107,6 +276,350 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             entries, label = local_crew.chain_for_role("coder", w_eff["coder"], c_eff)
         self.assertEqual(label, "*coder")
         self.assertEqual(entries, [{"engine": "agy", "model": "gemini-4-neon-xhigh"}])
+
+    def test_legal_privacy_role_configuration(self):
+        workers = self.crew.workers()
+        spec = workers["legal_privacy"]
+        self.assertEqual(spec["chain"], "think")
+        self.assertEqual(spec["dept"], "operations")
+        self.assertEqual(spec["output"], "runs")
+        self.assertNotIn("web_search", spec)
+        self.assertFalse(spec.get("readonly", False))
+
+    def test_departments_and_role_permissions(self):
+        workers = self.crew.workers()
+        self.assertEqual({s["dept"] for s in workers.values()},
+                         {"engineering", "marketing", "product", "sales", "operations", "ads"})
+        agency = (REPO_DIR / "skills/agency/SKILL.md").read_text()
+        for role, spec in workers.items():
+            if spec["dept"] not in ("engineering", "marketing"):
+                self.assertIn(f"`{role}`", agency)
+        self.assertEqual([r for r, s in workers.items() if "web_search" in s], ["researcher"])
+        manifest = {"task_id": "T1", "status": "completed", "summary": "ok", "files_changed": [],
+                    "tests": [], "evidence": [], "risks": [], "requires_decision": False, "next_action": ""}
+        chain = {"code": [{"engine": "codex", "model": "test"}]}
+        expected_kinds = dict.fromkeys(("architect", "coder", "frontend", "qa", "security_reviewer",
+                                       "devops", "debugger", "docs_writer"), "engineering")
+        expected_kinds.update(dict.fromkeys(("strategist", "content", "seo_writer", "social_growth", "design", "qc"), "marketing"))
+        expected_kinds.update(dict.fromkeys(("product_manager", "researcher", "sales_consultant", "customer_success",
+                                            "data_analyst", "finance_analyst", "operations", "legal_privacy",
+                                            "ads_strategist", "ads_analyst", "business_reviewer"), "moretech_ops"))
+        self.assertEqual(set(expected_kinds), set(workers))
+        for role, spec in workers.items():
+            with self.subTest(role=role), mock.patch.object(self.crew, "_planner_write_dir", return_value=self.runs) as write, \
+                 mock.patch.object(self.crew.run_ledger, "RunLedger") as ledger, \
+                 mock.patch.dict(self.crew.ENGINES, {"codex": lambda *a, **k: (manifest, "")}), \
+                 mock.patch.object(self.crew, "git_state", return_value=None):
+                single = {role: {**spec, "chain": "code"}}
+                code, result = self.crew.run_task(role, "Task T1", single, chain, explicit_run="test-run")
+                self.assertEqual(code, 0, result)
+                self.assertEqual(write.called, role in ("architect", "strategist"))
+                self.assertEqual(ledger.return_value.ensure_run.call_args.kwargs["kind"], expected_kinds[role])
+
+    def test_isolated_workspaces_and_preflight(self):
+        roles = ("product_manager", "researcher", "sales_consultant", "customer_success", "data_analyst",
+                 "finance_analyst", "operations", "legal_privacy", "ads_strategist", "ads_analyst")
+        workers = self.crew.workers()
+        commands = []
+        def invoke(cmd, **kwargs):
+            commands.append(cmd)
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"task_id": "T1", "status": "completed",
+                "summary": "ok", "files_changed": [], "tests": [], "evidence": [], "risks": [],
+                "requires_decision": False, "next_action": ""}))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        chain = {"code": [{"engine": "codex", "model": "test"}]}
+        with mock.patch.object(self.crew.subprocess, "run", side_effect=invoke), \
+             mock.patch.object(self.crew, "git_state", return_value=None):
+            for role in roles:
+                code, result = self.crew.run_task(role, "Task T1 company-runs/other/", {role: {**workers[role], "chain": "code"}},
+                                                  chain, explicit_run="chosen")
+                self.assertEqual(code, 0, result)
+                cmd = commands[-1]
+                self.assertEqual(cmd[cmd.index("-C") + 1], str(self.runs.resolve() / "chosen" / role))
+                self.assertNotIn("--add-dir", cmd)
+                self.assertNotIn(os.getcwd(), cmd)
+                self.assertEqual(cmd[cmd.index("--web-search"):cmd.index("--web-search") + 2],
+                                 ["--web-search", "cached"] if role == "researcher" else ["--web-search", "disabled"])
+        for args in (["coder", "x", "researcher", "x"], ["--run", "../bad", "coder", "x"],
+                     ["--run", "ledger.sqlite", "coder", "x"], ["--run", "report-", "architect", "x"],
+                     ["--run", "report.", "researcher", "x"]):
+            with self.subTest(args=args), mock.patch.object(sys, "argv", ["crew", *args]), \
+                 mock.patch.dict(os.environ, {"CREW_RUN_ID": ""}), mock.patch.object(self.crew, "run_task") as run, \
+                 redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                self.crew.main()
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        (self.runs / "linked").symlink_to(self.tmp, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.crew._isolated_write_dir("linked", "researcher")
+        (self.runs / "chosen" / "linked").symlink_to(self.tmp, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.crew._isolated_write_dir("chosen", "linked")
+
+    def test_fallback_search_and_explicit_planner_run(self):
+        workers = self.crew.workers()
+        chain = {"fallback": [{"engine": "agy", "model": "first"}, {"engine": "codex", "model": "second"}]}
+        commands = []
+        def invoke(cmd, **kwargs):
+            commands.append(cmd)
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"task_id": "T1", "status": "completed",
+                "summary": "ok", "files_changed": [], "tests": [], "evidence": [], "risks": [],
+                "requires_decision": False, "next_action": ""}))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(self.crew.subprocess, "run", side_effect=invoke), \
+             mock.patch.dict(self.crew.ENGINES, {"agy": lambda *a, **k: (None, "failed")}), \
+             mock.patch.object(self.crew, "git_state", return_value=None):
+            for role, spec in workers.items():
+                code, result = self.crew.run_task(role, "Task T1", {role: {**spec, "chain": "fallback"}},
+                                                  chain, explicit_run="chosen")
+                self.assertEqual(code, 0, result)
+                flags = commands[-1]
+                self.assertEqual(flags[flags.index("--web-search"):flags.index("--web-search") + 2],
+                                 ["--web-search", "cached"] if role == "researcher" else ["--web-search", "disabled"])
+        with mock.patch.object(self.crew, "_planner_write_dir", return_value=self.runs) as planner, \
+             mock.patch.dict(self.crew.ENGINES, {"codex": lambda *a, **k: (None, "failed")}), \
+             mock.patch.object(self.crew, "git_state", return_value=None):
+            self.crew.run_task("architect", "company-runs/other/", {"architect": {**workers["architect"], "chain": "code"}},
+                               {"code": [{"engine": "codex", "model": "test"}]}, explicit_run="chosen", force_run=True)
+            planner.assert_called_once_with("", "chosen")
+
+    def test_usage_with_invalid_department(self):
+        workers, chains = self.crew.workers(), self.crew.chains()
+        workers["coder"]["dept"] = None
+        workers["qa"]["dept"] = []
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            self.crew.usage(workers, chains)
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("[--run <slug>]", output.getvalue())
+        self.assertIn("[--engine codex|agy]", output.getvalue())
+
+    def test_engine_flag_filtering_ordering_and_validation(self):
+        from lib import run_ledger
+
+        fake_co = self.tmp / "engine_co"
+        fake_co.mkdir()
+        for name in ("workers.json", "contract.md", "tools.py", "schemas"):
+            src = COMPANY_DIR / name
+            (fake_co / name).symlink_to(src, target_is_directory=src.is_dir())
+        (fake_co / "chains.json").write_text(json.dumps({
+            "code": [
+                {"engine": "codex", "model": "c1"},
+                {"engine": "agy", "model": "a1"},
+                {"engine": "codex", "model": "c2"},
+                {"engine": "agy", "model": "a2"},
+            ],
+            "think": [
+                {"engine": "codex", "model": "t-codex"},
+                {"engine": "agy", "model": "t-agy"},
+            ],
+            "review": [
+                {"engine": "codex", "model": "only-codex"},
+            ],
+            "ui": [{"engine": "agy", "model": "u1"}],
+            "fast": [{"engine": "codex", "model": "f1"}],
+        }), encoding="utf-8")
+
+        manifest_ok = {
+            "task_id": "T-ENG",
+            "status": "completed",
+            "summary": "ok",
+            "files_changed": [],
+            "tests": [],
+            "evidence": [],
+            "risks": [],
+            "requires_decision": False,
+            "next_action": "",
+        }
+
+        with load_crew_module(fake_co, self.runs) as mod:
+            # 1. --engine agy tries only agy entries in chain order, never codex
+            codex_calls, agy_calls = [], []
+
+            def fake_codex(entry, *args, **kwargs):
+                codex_calls.append(entry["model"])
+                return manifest_ok, ""
+
+            def fake_agy_second_wins(entry, *args, **kwargs):
+                agy_calls.append(entry["model"])
+                if entry["model"] == "a1":
+                    return None, "a1 failed"
+                return manifest_ok, ""
+
+            stdout = StringIO()
+            with mock.patch.dict(mod.ENGINES, {"codex": fake_codex, "agy": fake_agy_second_wins}), \
+                 mock.patch.object(mod, "git_state", return_value=None), \
+                 mock.patch.object(sys, "argv", ["crew", "--engine", "agy", "coder", "Task T1"]), \
+                 mock.patch("sys.stdout", stdout), \
+                 self.assertRaises(SystemExit) as exit_ok:
+                mod.main()
+            self.assertEqual(exit_ok.exception.code, 0)
+            self.assertEqual(codex_calls, [])
+            self.assertEqual(agy_calls, ["a1", "a2"])
+            self.assertIn("agy/a2", stdout.getvalue())
+            self.assertIn("manifest=ok", stdout.getvalue())
+
+            ledger = run_ledger.RunLedger(self.runs / "ledger.sqlite")
+            attempts_1 = ledger.list_attempts(window_hours=24.0)
+            self.assertEqual([(a["engine"], a["model"]) for a in reversed(attempts_1)],
+                             [("agy", "a1"), ("agy", "a2")])
+
+            # 2. Even when all agy entries fail, no codex attempt is tried or recorded
+            agy_fail_calls = []
+
+            def fake_agy_all_fail(entry, *args, **kwargs):
+                agy_fail_calls.append(entry["model"])
+                return None, f"{entry['model']} failed"
+
+            with mock.patch.dict(mod.ENGINES, {"codex": fake_codex, "agy": fake_agy_all_fail}), \
+                 mock.patch.object(mod, "git_state", return_value=None), \
+                 mock.patch.object(sys, "argv", ["crew", "--engine", "agy", "coder", "Task T2"]), \
+                 mock.patch("sys.stdout", StringIO()), redirect_stderr(StringIO()), \
+                 self.assertRaises(SystemExit) as exit_fail:
+                mod.main()
+            self.assertEqual(exit_fail.exception.code, 1)
+            self.assertEqual(codex_calls, [])
+            self.assertEqual(agy_fail_calls, ["a1", "a2"])
+            attempts_2 = ledger.list_attempts(window_hours=24.0)
+            self.assertTrue(all(a["engine"] == "agy" for a in attempts_2))
+            self.assertEqual(len(attempts_2), 4)
+
+            # 3. Both flag orders (--engine agy --run s and --run s --engine agy) work for isolated roles
+            for order_slug, cli_flags in (
+                ("eng-first", ["--engine", "agy", "--run", "eng-first"]),
+                ("run-first", ["--run", "run-first", "--engine", "agy"]),
+            ):
+                seen_cwds = []
+
+                def fake_agy_isolated(entry, prompt, schema, worker_cwd, dirs, timeout, readonly=False):
+                    seen_cwds.append((entry["model"], worker_cwd))
+                    return manifest_ok, ""
+
+                with self.subTest(order=order_slug), \
+                     mock.patch.dict(mod.ENGINES, {"codex": fake_codex, "agy": fake_agy_isolated}), \
+                     mock.patch.object(mod, "git_state", return_value=None), \
+                     mock.patch.object(sys, "argv", ["crew", *cli_flags, "researcher", "Task R1"]), \
+                     mock.patch("sys.stdout", StringIO()), \
+                     self.assertRaises(SystemExit) as iso_exit:
+                    mod.main()
+                self.assertEqual(iso_exit.exception.code, 0)
+                self.assertEqual(codex_calls, [])
+                self.assertEqual(seen_cwds, [("t-agy", str(self.runs.resolve() / order_slug / "researcher"))])
+
+            # 4. Invalid, missing, repeated flags, and roles with no matching engine exit 2 before calling any engine
+            bad_invocations = [
+                (["--engine"], ""),
+                (["--engine", "bogus", "coder", "x"], ""),
+                (["--engine", "agy", "--engine", "codex", "coder", "x"], ""),
+                (["--engine", "agy", "--engine", "agy", "coder", "x"], ""),
+                (["--run", "s1", "--run", "s2", "coder", "x"], ""),
+                (["--run", "--engine", "agy", "coder", "x"], ""),
+                (["--engine", "agy"], ""),
+                (["--engine", "agy", "qc", "x"], "qc"),
+                (["--engine", "agy", "coder", "x", "qc", "y"], "qc"),
+            ]
+            for bad_args, expected_err in bad_invocations:
+                called = []
+
+                def fail_if_called(entry, *args, **kwargs):
+                    called.append(entry)
+                    return manifest_ok, ""
+
+                err_buf = StringIO()
+                with self.subTest(bad_args=bad_args), \
+                     mock.patch.dict(mod.ENGINES, {"codex": fail_if_called, "agy": fail_if_called}), \
+                     mock.patch.object(sys, "argv", ["crew", *bad_args]), \
+                     redirect_stderr(err_buf), \
+                     self.assertRaises(SystemExit) as bad_exit:
+                    mod.main()
+                self.assertEqual(bad_exit.exception.code, 2)
+                self.assertEqual(called, [])
+                self.assertTrue(err_buf.getvalue().strip())
+                if expected_err:
+                    self.assertIn(expected_err, err_buf.getvalue())
+
+    def test_search_flags_and_local_override(self):
+        fake = self.tmp / "company"
+        fake.mkdir()
+        (fake / "workers.json").symlink_to(COMPANY_DIR / "workers.json")
+        (fake / "workers.local.json").write_text(json.dumps({"researcher": {
+            "web_search": "live", "output": "other", "dept": "engineering"}}))
+        with load_crew_module(fake, self.runs) as crew:
+            researcher = crew.workers()["researcher"]
+            self.assertEqual((researcher["web_search"], researcher["output"], researcher["dept"]),
+                             ("cached", "runs", "product"))
+        commands = []
+        def invoke(cmd, **kwargs):
+            commands.append(cmd)
+            Path(cmd[cmd.index("-o") + 1]).write_text("{}")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(self.crew.subprocess, "run", side_effect=invoke):
+            for role, spec in self.crew.workers().items():
+                entry = {"model": "test"}
+                if "web_search" in spec:
+                    entry["web_search"] = spec["web_search"]
+                with redirect_stderr(StringIO()) as normal_err:
+                    self.crew.run_codex(entry, "brief", "schema", str(self.tmp), [], 10)
+                self.assertEqual(normal_err.getvalue(), "")
+                cmd = commands[-1]
+                self.assertEqual(cmd.count("--web-search"), 1)
+                self.assertEqual(
+                    cmd[cmd.index("--web-search"):cmd.index("--web-search") + 2],
+                    ["--web-search", "cached"] if role == "researcher" else ["--web-search", "disabled"],
+                )
+            with redirect_stderr(StringIO()) as disabled_err:
+                self.crew.run_codex({"model": "test", "web_search": "disabled"}, "brief", "schema", str(self.tmp), [], 10)
+            self.assertEqual(disabled_err.getvalue(), "")
+            self.assertEqual(
+                commands[-1][commands[-1].index("--web-search"):commands[-1].index("--web-search") + 2],
+                ["--web-search", "disabled"],
+            )
+            with redirect_stderr(StringIO()) as warning:
+                self.crew.run_codex({"model": "test", "web_search": "live"}, "brief", "schema", str(self.tmp), [], 10)
+            self.assertIn("unsupported web_search", warning.getvalue())
+            cmd = commands[-1]
+            self.assertEqual(cmd.count("--web-search"), 1)
+            self.assertEqual(cmd[cmd.index("--web-search"):cmd.index("--web-search") + 2], ["--web-search", "disabled"])
+
+    def test_review_round_limit_sanitizes_pii_without_dropping_limit(self):
+        from lib import run_ledger
+
+        ledger = run_ledger.RunLedger(self.runs / "ledger.sqlite")
+        secret_repo = self.tmp / "client-0912345678-sk-proj-1234567890abcdef1234"
+        ledger.ensure_run("ops-pii", kind="moretech_ops", repo_path=str(secret_repo), title="ops-pii")
+        task_id = "DOC-0987654321"
+        for pid in (101, 102, 103):
+            ledger.record_task_start("ops-pii", task_id, "business_reviewer")
+            aid = ledger.record_attempt_start("ops-pii", task_id, "codex", "m1", pid=pid)
+            ledger.record_attempt_finish(aid, "ok")
+
+        res = ledger.review_round_limit("ops-pii", "business_reviewer", task_id, False)
+        self.assertEqual(res["rounds"], 3)
+        self.assertIsNotNone(res["gate_id"])
+        gate = ledger.get_gate(res["gate_id"])
+        self.assertEqual(gate["task_id"], task_id)
+        self.assertEqual(ledger.get_task("ops-pii", task_id)["task_id"], task_id)
+        self.assertNotIn("0987654321", gate["title"])
+        self.assertIn("[REDACTED:vn_phone]", gate["title"])
+        self.assertNotIn("0912345678", gate["repo_or_channel"])
+        self.assertNotIn("sk-proj-1234567890abcdef1234", gate["repo_or_channel"])
+        self.assertEqual(ledger.review_round_limit("ops-pii", "business_reviewer", "DOC-0911223344", False)["rounds"], 0)
+
+    def test_agency_symlinks_install_and_uninstall(self):
+        home, env = self.gemini_install_environment()
+        source = (REPO_DIR / "install.sh").read_text().split("<<'PY'\n")[2].split("\nPY\n")[0]
+        result = subprocess.run([sys.executable, "-I", "-", str(REPO_DIR), str(home), "apply", "1", "1", "1"],
+                                input=source, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        links = [home / parent / "agency" for parent in
+                 (".claude/skills", ".codex/skills", ".gemini/config/skills")]
+        for link in links:
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), (REPO_DIR / "skills/agency").resolve())
+        removed = subprocess.run(["bash", str(REPO_DIR / "uninstall.sh"), "--yes"],
+                                 env=env, capture_output=True, text=True)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        for link in links:
+            self.assertFalse(link.is_symlink())
 
     def test_cooldown_parsing_and_half_open_circuit_breaker(self):
         with mock.patch.dict(os.environ, {"CREW_COOLDOWN": "15m"}):
@@ -320,7 +833,10 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         )
         self.assertEqual(inst.returncode, 0, inst.stderr)
         self.assertNotIn("/agents/gem-", inst.stdout)
-        self.assertNotIn("/agents/gemini-dispatcher/", inst.stdout)
+        self.assertNotIn("/agents/Jarvis/", inst.stdout)
+        self.assertNotIn("/agents/Gem-Jarvis/", inst.stdout)
+        self.assertNotIn("/agents/MORETECH-Jarvis/", inst.stdout)
+        self.assertNotIn("/agents/MORETECH-Gem-Jarvis/", inst.stdout)
 
     def gemini_install_environment(self):
         home, shim = self.tmp / "Nhà thử nghiệm 🧪", self.tmp / "bin"
@@ -368,6 +884,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         for name in ("bin", "skills", "claude-md", "requirements.txt"):
             (repo / name).symlink_to(REPO_DIR / name, target_is_directory=(REPO_DIR / name).is_dir())
         for name in ("chains.json", "contract.md", "dispatcher.md", "gemini-dispatcher.md",
+                     "moretech-dispatcher.md", "moretech-gemini-dispatcher.md",
                      "tools.py", "mcp_server.py", "schemas", "lib"):
             (repo / "company" / name).symlink_to(COMPANY_DIR / name,
                                                target_is_directory=(COMPANY_DIR / name).is_dir())
@@ -400,7 +917,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         empty = self.configure_gemini(empty_home, repo)
         self.assertEqual(empty.returncode, 0, empty.stderr)
         self.assertEqual({p.parent.name for p in (empty_home / ".gemini/config/agents").glob("*/agent.md")},
-                         {"crew-dispatcher", "gemini-dispatcher"})
+                         {"Jarvis", "Gem-Jarvis", "MORETECH-Jarvis", "MORETECH-Gem-Jarvis"})
 
     def test_gemini_invalid_workers_fail_before_writing(self):
         home, _ = self.gemini_install_environment()
@@ -434,7 +951,31 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         (Path(env["PATH"]) / "agy").symlink_to(shutil.which("agy"))
         target = self.tmp / "owned.md"
         target.write_text("Generated by agent-company install.sh\nKeep this symlink target\n")
-        for name in ("gemini-dispatcher", "gem-coder"):
+        bad_repo = self.gemini_source_repository()
+        (bad_repo / "company/workers.json").symlink_to(COMPANY_DIR / "workers.json")
+        (bad_repo / "company/moretech-dispatcher.md").unlink()
+        (bad_repo / "company/moretech-dispatcher.md").write_text(
+            "only Jarvis without the run flag", encoding="utf-8"
+        )
+        bad_home = self.tmp / "bad-home-missing-run"
+        bad_home.mkdir()
+        bad_res = self.configure_gemini(bad_home, bad_repo)
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("Error:", bad_res.stderr)
+        self.assertEqual(list(bad_home.iterdir()), [])
+
+        (bad_repo / "company/moretech-dispatcher.md").write_text(
+            "only crew --run without the dispatcher name", encoding="utf-8"
+        )
+        ok_home = self.tmp / "ok-home-no-dispatcher-name"
+        ok_home.mkdir()
+        ok_res = self.configure_gemini(ok_home, bad_repo)
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        generated_mg = (ok_home / ".gemini/config/agents/MORETECH-Gem-Jarvis/agent.md").read_text()
+        self.assertIn("crew --engine agy --run", generated_mg)
+        self.assertNotIn("crew --run", generated_mg)
+
+        for name in ("Jarvis", "Gem-Jarvis", "MORETECH-Jarvis", "MORETECH-Gem-Jarvis", "gem-coder"):
             path = home / f".gemini/config/agents/{name}/agent.md"
             path.parent.mkdir(parents=True)
             for linked in (False, True):
@@ -474,10 +1015,13 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertEqual(installed.returncode, 0, installed.stderr)
         agents = home / ".gemini/config/agents"
         workers = json.loads((COMPANY_DIR / "workers.json").read_text())
-        self.assertEqual(len(workers), 14)
+        self.assertEqual(len(workers), 25)
+        workers = native_workers(workers)
+        self.assertEqual(len(workers), 15)
         self.assertEqual({p.parent.name for p in agents.glob("*/agent.md")},
-                         {"crew-dispatcher", "gemini-dispatcher"} | {f"gem-{r}" for r in workers})
-        models = {"think": "pro", "review": "pro", "fast": "flash", "code": "inherit", "ui": "inherit"}
+                         {"Jarvis", "Gem-Jarvis", "MORETECH-Jarvis",
+                          "MORETECH-Gem-Jarvis"} | {f"gem-{r}" for r in workers})
+        models = {"think": "pro", "review": "pro", "ui": "pro", "code": "flash", "fast": "flash"}
         allowed = {"read_file", "edit_file", "write_file", "run_command", "send_message",
                    "invoke_subagent", "manage_subagents"}
         for role, worker in workers.items():
@@ -502,30 +1046,93 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 self.assertIn("DUY NHẤT một dòng JSON Handoff Manifest", body)
                 self.assertEqual("cấm ghi/sửa bất kỳ file nào" in body, readonly)
                 self.assertIn("Generated by agent-company install.sh", body)
-        gemini = (agents / "gemini-dispatcher/agent.md").read_text()
-        fields, _ = self.agent_frontmatter(agents / "gemini-dispatcher/agent.md")
+        gemini = (agents / "Gem-Jarvis/agent.md").read_text()
+        fields, _ = self.agent_frontmatter(agents / "Gem-Jarvis/agent.md")
         self.assertEqual(fields, {
-            "name": "gemini-dispatcher",
+            "name": "Gem-Jarvis",
             "description": "Điều phối team Gemini-only (subagent native gem-*); dùng khi người dùng nhắc "
-                           "gemini team / gemini-dispatcher / team Gemini.",
+                           "Gem-Jarvis / gemini team / team Gemini.",
             "tools": ["read_file", "run_command", "invoke_subagent", "send_message", "manage_subagents"],
             "commandExecutionPolicy": "auto", "subagent": True,
         })
         self.assertLessEqual(set(fields["tools"]), allowed)
-        self.assertIn("name: gemini-dispatcher\n", gemini)
+        self.assertIn("name: Gem-Jarvis\n", gemini)
         self.assertIn("tools: [read_file, run_command, invoke_subagent, send_message, manage_subagents]\n", gemini)
         self.assertIn("commandExecutionPolicy: auto\nsubagent: true\n---\n", gemini)
-        self.assertIn("Antigravity Gemini team: agy --agent gemini-dispatcher -->\n", gemini)
+        self.assertIn("Antigravity Gemini team: agy --agent Gem-Jarvis -->\n", gemini)
         self.assertTrue(gemini.endswith((COMPANY_DIR / "gemini-dispatcher.md").read_text()))
-        crew = (agents / "crew-dispatcher/agent.md").read_text()
-        fields, _ = self.agent_frontmatter(agents / "crew-dispatcher/agent.md")
+        self.assertIn("crew --engine agy --run", gemini)
+        self.assertNotIn("quota Codex", gemini)
+        crew = (agents / "Jarvis/agent.md").read_text()
+        fields, _ = self.agent_frontmatter(agents / "Jarvis/agent.md")
         self.assertLessEqual(set(fields["tools"]), allowed)
-        self.assertEqual(crew, "---\nname: crew-dispatcher\ndescription: Điều phối team worker crew (Codex/Antigravity) "
-                         "cho việc code và marketing; không tự code. Giao cho agent này khi người dùng nhắc crew, "
-                         "crew-dispatcher, team engineering hoặc team marketing.\n"
+        self.assertEqual(crew, "---\nname: Jarvis\ndescription: Điều phối team worker crew (Codex/Antigravity) "
+                         "cho việc code, marketing, sản phẩm, kinh doanh, vận hành và quảng cáo; không tự code. Giao cho agent này khi người dùng nhắc Jarvis, crew hoặc các phòng ban này.\n"
                          "tools:\n  - read_file\n  - run_command\ncommandExecutionPolicy: auto\nsubagent: true\n---\n"
                          "<!-- Generated by agent-company install.sh. Antigravity as dispatcher: "
-                         "agy --agent crew-dispatcher -->\n" + (COMPANY_DIR / "dispatcher.md").read_text())
+                         "agy --agent Jarvis -->\n" + (COMPANY_DIR / "dispatcher.md").read_text())
+        moretech = (agents / "MORETECH-Jarvis/agent.md").read_text()
+        fields, _ = self.agent_frontmatter(agents / "MORETECH-Jarvis/agent.md")
+        self.assertEqual(fields, {
+            "name": "MORETECH-Jarvis",
+            "description": "Điều phối việc của shop MORETECH: báo giá, chăm sóc khách, gia hạn, báo cáo, "
+                           "giá bán, SOP, pháp lý, quảng cáo và nội dung; chỉ soạn nháp chờ duyệt. "
+                           "Dùng khi chủ shop chọn trực tiếp tác nhân này.",
+            "tools": ["read_file", "write_file", "run_command"],
+            "commandExecutionPolicy": "auto", "subagent": False,
+        })
+        self.assertLessEqual(set(fields["tools"]), allowed)
+        self.assertIn("name: MORETECH-Jarvis\n", moretech)
+        self.assertIn("tools: [read_file, write_file, run_command]\n", moretech)
+        self.assertIn("commandExecutionPolicy: auto\nsubagent: false\n---\n", moretech)
+        self.assertIn("MORETECH shop team: agy --agent MORETECH-Jarvis -->\n", moretech)
+        moretech_body = (COMPANY_DIR / "moretech-dispatcher.md").read_text()
+        self.assertTrue(moretech.endswith(moretech_body))
+        for required_phrase in (
+            "write_file",
+            "không lưu qua lệnh shell",
+            "owner_approved",
+            "crew gate resolve",
+            "-research",
+            "Bảng đối chiếu mã không ghi ra file",
+        ):
+            self.assertIn(required_phrase, moretech)
+        for forbidden_mcp in ("_upsert", "_toggle", "stage_", "rollback", "import_batch"):
+            self.assertNotIn(forbidden_mcp, moretech)
+
+        moretech_gemini = (agents / "MORETECH-Gem-Jarvis/agent.md").read_text()
+        fields, _ = self.agent_frontmatter(agents / "MORETECH-Gem-Jarvis/agent.md")
+        self.assertEqual(fields, {
+            "name": "MORETECH-Gem-Jarvis",
+            "description": "Như MORETECH-Jarvis nhưng chỉ dùng quota Gemini: mọi worker của shop MORETECH "
+                           "chạy bằng Gemini, không dùng Codex; chỉ soạn nháp chờ duyệt. "
+                           "Dùng khi chủ shop chọn trực tiếp tác nhân này.",
+            "tools": ["read_file", "write_file", "run_command"],
+            "commandExecutionPolicy": "auto", "subagent": False,
+        })
+        self.assertLessEqual(set(fields["tools"]), allowed)
+        for forbidden_tool in ("invoke_subagent", "send_message", "manage_subagents"):
+            self.assertNotIn(forbidden_tool, fields["tools"])
+        self.assertIn("name: MORETECH-Gem-Jarvis\n", moretech_gemini)
+        self.assertIn("tools: [read_file, write_file, run_command]\n", moretech_gemini)
+        self.assertIn("commandExecutionPolicy: auto\nsubagent: false\n---\n", moretech_gemini)
+        self.assertIn("MORETECH Gemini team: agy --agent MORETECH-Gem-Jarvis -->\n", moretech_gemini)
+        moretech_gemini_head = (COMPANY_DIR / "moretech-gemini-dispatcher.md").read_text()
+        moretech_gemini_base = moretech_body.replace("crew --run", "crew --engine agy --run")
+        self.assertTrue(moretech_gemini.endswith(moretech_gemini_head + moretech_gemini_base))
+        self.assertIn("Jarvis", moretech_gemini)
+        self.assertNotIn("crew --run", moretech_gemini)
+        for required_phrase in (
+            "write_file",
+            "không lưu qua lệnh shell",
+            "owner_approved",
+            "crew gate resolve",
+            "-research",
+            "Bảng đối chiếu mã không ghi ra file",
+        ):
+            self.assertIn(required_phrase, moretech_gemini)
+        for forbidden_mcp in ("_upsert", "_toggle", "stage_", "rollback", "import_batch"):
+            self.assertNotIn(forbidden_mcp, moretech_gemini)
 
     def test_gemini_backups_ownership_and_uninstall(self):
         home, env = self.gemini_install_environment()
@@ -551,7 +1158,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("was not generated by agent-company", refused.stderr)
         self.assertEqual(coder.read_text(), "User-owned agent\n")
-        dispatcher = agents / "gemini-dispatcher/agent.md"
+        dispatcher = agents / "Gem-Jarvis/agent.md"
         dispatcher.write_text("Điều phối riêng: không có marker\n")
         empty = agents / "gem-empty/agent.md"
         empty.parent.mkdir()
@@ -564,23 +1171,34 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         stale = agents / "gem-retired/agent.md"
         stale.parent.mkdir()
         stale.write_bytes(original)
+        old_generated = agents / "crew-dispatcher/agent.md"
+        old_generated.parent.mkdir()
+        old_generated.write_bytes(original)
         linked = agents / "gem-linked/agent.md"
         linked.parent.mkdir()
         linked.symlink_to(stale)
         directory_link = agents / "gem-linked-directory"
         directory_link.symlink_to(coder.parent, target_is_directory=True)
+        self.assertTrue((agents / "MORETECH-Jarvis/agent.md").exists())
+        self.assertTrue((agents / "MORETECH-Gem-Jarvis/agent.md").exists())
         snapshot = self.agent_snapshot(agents)
         preview = subprocess.run(["bash", str(REPO_DIR / "uninstall.sh"), "--dry-run"],
                                  env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertIn(str(stale), preview.stdout)
+        self.assertIn(str(old_generated), preview.stdout)
+        self.assertIn(str(agents / "MORETECH-Jarvis/agent.md"), preview.stdout)
+        self.assertIn(str(agents / "MORETECH-Gem-Jarvis/agent.md"), preview.stdout)
         self.assertTrue(stale.exists())
         self.assertEqual(self.agent_snapshot(agents), snapshot)
         removed = subprocess.run(["bash", str(REPO_DIR / "uninstall.sh"), "--yes"],
                                  env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((agents / "crew-dispatcher").exists())
+        self.assertFalse((agents / "MORETECH-Jarvis").exists())
+        self.assertFalse((agents / "MORETECH-Gem-Jarvis").exists())
         self.assertEqual({p.name for p in agents.iterdir()},
-                         {"gem-coder", "gem-linked", "gem-linked-directory", "gemini-dispatcher",
+                         {"gem-coder", "gem-linked", "gem-linked-directory", "Gem-Jarvis",
                           "gem-empty", "personal", "gem-qa"})
         self.assertEqual(coder.read_text(), "User-owned agent\n")
         self.assertEqual(dispatcher.read_text(), "Điều phối riêng: không có marker\n")
@@ -595,6 +1213,37 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                                   env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertEqual(self.agent_snapshot(agents), snapshot)
+
+    def test_gemini_legacy_dispatcher_migration_backups_generated_and_keeps_custom(self):
+        home, env = self.gemini_install_environment()
+        self.assertIsNotNone(shutil.which("agy"), "Real agy is required to verify installer detection")
+        (Path(env["PATH"]) / "agy").symlink_to(shutil.which("agy"))
+        agents = home / ".gemini/config/agents"
+        old_generated = agents / "crew-dispatcher/agent.md"
+        old_generated.parent.mkdir(parents=True)
+        generated_bytes = b"<!-- Generated by agent-company install.sh -->\nOld generated dispatcher\n"
+        old_generated.write_bytes(generated_bytes)
+        old_custom = agents / "gemini-dispatcher/agent.md"
+        old_custom.parent.mkdir(parents=True)
+        custom_bytes = b"---\nname: gemini-dispatcher\n---\nCustom user prompt\n"
+        old_custom.write_bytes(custom_bytes)
+
+        snapshot = self.agent_snapshot(agents)
+        dry = subprocess.run(["bash", str(REPO_DIR / "install.sh"), "--dry-run"],
+                             env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn(str(old_generated), dry.stdout)
+        self.assertEqual(self.agent_snapshot(agents), snapshot)
+
+        applied = self.configure_gemini(home)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertFalse(old_generated.exists())
+        backups = list(old_generated.parent.glob("agent.md.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), generated_bytes)
+        self.assertEqual(old_custom.read_bytes(), custom_bytes)
+        for name in ("Jarvis", "Gem-Jarvis", "MORETECH-Jarvis", "MORETECH-Gem-Jarvis"):
+            self.assertTrue((agents / f"{name}/agent.md").is_file())
 
     def test_gemini_shell_install_offline_dependency_failure_and_uninstall(self):
         home, env = self.gemini_install_environment()
@@ -621,9 +1270,10 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, "Missing offline dependencies must fail honestly")
                 self.assertIn("No matching distribution found for mcp==", result.stderr)
                 self.assertNotIn("Install complete.", result.stdout)
-                workers = json.loads((COMPANY_DIR / "workers.json").read_text())
+                workers = native_workers(json.loads((COMPANY_DIR / "workers.json").read_text()))
                 self.assertEqual({p.parent.name for p in agents.glob("*/agent.md")},
-                                 {"crew-dispatcher", "gemini-dispatcher"} | {f"gem-{r}" for r in workers})
+                                 {"Jarvis", "Gem-Jarvis", "MORETECH-Jarvis",
+                                  "MORETECH-Gem-Jarvis"} | {f"gem-{r}" for r in workers})
                 if snapshot is not None:
                     self.assertEqual(self.agent_snapshot(agents), snapshot)
                 snapshot = self.agent_snapshot(agents)
@@ -639,10 +1289,13 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         result = subprocess.run(["bash", str(REPO_DIR / "install.sh"), "--dry-run"],
                                 env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-        workers = json.loads((COMPANY_DIR / "workers.json").read_text())
-        for name in ["gemini-dispatcher", "crew-dispatcher"] + [f"gem-{r}" for r in workers]:
+        workers = native_workers(json.loads((COMPANY_DIR / "workers.json").read_text()))
+        for name in ["Gem-Jarvis", "MORETECH-Jarvis", "MORETECH-Gem-Jarvis", "Jarvis"] + [f"gem-{r}" for r in workers]:
             self.assertIn(str(home / f".gemini/config/agents/{name}/agent.md"), result.stdout)
-        self.assertIn("agy --agent gemini-dispatcher", result.stdout)
+        self.assertIn("agy --agent Jarvis", result.stdout)
+        self.assertIn("agy --agent Gem-Jarvis", result.stdout)
+        self.assertIn("agy --agent MORETECH-Jarvis", result.stdout)
+        self.assertIn("agy --agent MORETECH-Gem-Jarvis", result.stdout)
         self.assertEqual(list(home.iterdir()), [])
 
     def test_tools_cli_worktrees_and_install_lib_symlink(self):
@@ -965,9 +1618,9 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertNotEqual(res_missing.returncode, 0)
 
     def test_phase3_qa_discipline_clean_env_memory_and_gemini_agents(self):
-        # 1. Verify workers.json retains 14 roles and qa carries all 3 practical testing disciplines
+        # 1. Verify workers.json retains 25 roles and qa carries all 3 practical testing disciplines
         workers = json.loads((COMPANY_DIR / "workers.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(workers), 14)
+        self.assertEqual(len(workers), 25)
         qa = workers["qa"]
         self.assertEqual(qa["chain"], "think")
         self.assertFalse(qa.get("readonly", False))
@@ -1045,7 +1698,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertEqual(blocked_pii.returncode, 1)
         self.assertEqual(json.loads(blocked_pii.stdout)["status"], "blocked")
 
-        # 4. Verify install.sh generates gem-* & gemini-dispatcher cleanly with Phase 3 content
+        # 4. Verify install.sh generates gem-* & Gem-Jarvis cleanly with Phase 3 content
         home, _ = self.gemini_install_environment()
         installed = self.configure_gemini(home)
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1057,7 +1710,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertIn("CREW_WORKER=1", qa_body)
         self.assertIn("[UNTRUSTED_DATA:", qa_body)
         self.assertIn(qa_prompt, qa_body)
-        gem_disp = (agents / "gemini-dispatcher/agent.md").read_text(encoding="utf-8")
+        gem_disp = (agents / "Gem-Jarvis/agent.md").read_text(encoding="utf-8")
         self.assertIn("quote_untrusted_text", gem_disp)
         self.assertIn("crew memory", gem_disp)
 

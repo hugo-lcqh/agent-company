@@ -39,7 +39,7 @@ Covers:
    - `company/dispatcher.md` contains no `'''` and parses cleanly in generated TOML.
    - `company/contract.md`, `company/dispatcher.md`, `company/gemini-dispatcher.md`,
      `skills/engineering/SKILL.md`, and `skills/marketing/SKILL.md` contain no `osascript`.
-   - `company/workers.json` keeps 14 roles and `bash install.sh --dry-run && bash uninstall.sh --dry-run`
+   - `company/workers.json` keeps 25 roles and `bash install.sh --dry-run && bash uninstall.sh --dry-run`
      succeeds cleanly.
 
 Run with either:
@@ -93,6 +93,9 @@ EXPECTED_ROLES: frozenset[str] = frozenset(
         "qc",
         "debugger",
         "docs_writer",
+        "product_manager", "researcher", "sales_consultant", "customer_success",
+        "data_analyst", "finance_analyst", "operations", "legal_privacy", "ads_strategist", "ads_analyst",
+        "business_reviewer",
     }
 )
 
@@ -1453,9 +1456,9 @@ class TestPhase3PolicyDispatcherAndInstallerCompatibility(unittest.TestCase):
                 self.assertIn("MEMORY.md", text)
                 self.assertIn("0395.656.909", text)
 
-    def test_workers_json_has_14_roles_and_installer_dry_run_succeeds(self) -> None:
+    def test_workers_json_has_25_roles_and_installer_dry_run_succeeds(self) -> None:
         workers = json.loads((COMPANY_DIR / "workers.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(workers), 14)
+        self.assertEqual(len(workers), 25)
         self.assertEqual(set(workers.keys()), EXPECTED_ROLES)
 
         qa = workers["qa"]
@@ -1489,10 +1492,11 @@ class TestPhase3PolicyDispatcherAndInstallerCompatibility(unittest.TestCase):
         self.assertIn("/company/lib", iso_dry.stdout)
         self.assertEqual(list(iso_home.iterdir()), [], "dry-run must not mutate temp HOME")
 
-        # 2. Dry-run on current checkout environment
+        # 2. Dry-run with host PATH and isolated HOME
         host_dry = subprocess.run(
             ["bash", "-c", "bash install.sh --dry-run && bash uninstall.sh --dry-run"],
             cwd=str(REPO_DIR),
+            env={**os.environ, "HOME": str(iso_home), "LC_ALL": "C"},
             capture_output=True,
             text=True,
             timeout=25,

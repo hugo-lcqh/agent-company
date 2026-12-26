@@ -105,6 +105,7 @@ _TASK_ID_RE = re.compile(
     r"(?:^|[\s(\[])(?:task_id\s*[:=]\s*|Task\s*:?\s+)([A-Za-z0-9][A-Za-z0-9._-]{0,63})\b",
     re.IGNORECASE,
 )
+_PASSED_MARK = "task_completed"
 _SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _SCHEMA_SQL = """
@@ -1030,6 +1031,13 @@ class RunLedger:
                     clean_task_id,
                 ),
             )
+            if status == "completed":
+                # Rerunning a task clears completed_at; keep the pass on its attempt so review rounds reset for good.
+                conn.execute(
+                    "UPDATE attempts SET error_excerpt = ? WHERE attempt_id = (SELECT attempt_id FROM attempts "
+                    "WHERE run_id = ? AND task_id = ? AND outcome = 'ok' ORDER BY finished_at DESC LIMIT 1)",
+                    (_PASSED_MARK, clean_run_id, clean_task_id),
+                )
             run_status = self._recompute_run_status_in_tx(conn, clean_run_id, now)
             row = conn.execute(
                 "SELECT * FROM tasks WHERE run_id = ? AND task_id = ?",
@@ -1038,6 +1046,71 @@ class RunLedger:
             result = _row_to_dict(row)
             result["run_status"] = run_status
             return result
+
+        return self._run_write(_tx)
+
+    def review_round_limit(self, run_id: str, role: str, task_id: str, engineering: bool) -> dict[str, Any]:
+        """Count successful review processes and atomically reuse or create the limit gate."""
+        if not all(isinstance(v, str) and v.strip() for v in (run_id, role, task_id)):
+            raise ValueError("run_id, role and task_id must be non-empty strings")
+        clean_run_id = run_id.strip()
+        clean_role = role.strip()
+        clean_task_id = task_id.strip()
+        scope_task = None if engineering else clean_task_id
+        title = sanitize_error_excerpt(
+            f"Giới hạn vòng soát: {clean_role}" + (f"/{clean_task_id}" if scope_task else "")
+        )
+        question = "Đã 3 vòng soát liên tiếp chưa đạt. Xem lỗi còn lại rồi quyết định: cho soát tiếp hay dừng?"
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = time.time()
+            task_filter = "" if engineering else " AND t.task_id = ?"
+            task_args = (clean_run_id, clean_role) if engineering else (clean_run_id, clean_role, clean_task_id)
+            completed = conn.execute(
+                "SELECT MAX(t.completed_at) FROM tasks t WHERE t.run_id = ? AND t.role = ? "
+                "AND t.status = 'completed'" + task_filter, task_args,
+            ).fetchone()[0]
+            passed = conn.execute(
+                "SELECT MAX(a.finished_at) FROM attempts a JOIN tasks t "
+                "ON t.run_id = a.run_id AND t.task_id = a.task_id "
+                "WHERE t.run_id = ? AND t.role = ? AND a.outcome = 'ok' AND a.error_excerpt = ?"
+                + task_filter, (clean_run_id, clean_role, _PASSED_MARK) + ((clean_task_id,) if scope_task else ()),
+            ).fetchone()[0]
+            gate_args = (clean_run_id, title, scope_task)
+            approved = conn.execute(
+                "SELECT MAX(resolved_at) FROM decision_gates WHERE run_id = ? AND title = ? "
+                "AND task_id IS ? AND source = 'worker_failure' AND status IN ('approved', 'resolved')",
+                gate_args,
+            ).fetchone()[0]
+            cutoff = max(float(completed or 0), float(passed or 0), float(approved or 0),
+                         now - 86400 if clean_run_id.startswith('repo:') else 0)
+            count = conn.execute(
+                "SELECT COUNT(DISTINCT a.pid) FROM attempts a JOIN tasks t "
+                "ON t.run_id = a.run_id AND t.task_id = a.task_id "
+                "WHERE t.run_id = ? AND t.role = ?" + task_filter +
+                " AND a.outcome = 'ok' AND a.finished_at > ? AND a.pid IS NOT NULL",
+                (*task_args, cutoff),
+            ).fetchone()[0]
+            if count < 3:
+                return {"rounds": count, "gate_id": None}
+            gate = conn.execute(
+                "SELECT gate_id FROM decision_gates WHERE run_id = ? AND title = ? AND task_id IS ? "
+                "AND source = 'worker_failure' AND status = 'pending' ORDER BY created_at LIMIT 1",
+                gate_args,
+            ).fetchone()
+            gate_id = gate[0] if gate else f"gate_{uuid.uuid4().hex[:12]}"
+            if gate is None:
+                repo_row = conn.execute("SELECT repo_path FROM runs WHERE run_id = ?", (clean_run_id,)).fetchone()
+                repo_or_channel = sanitize_error_excerpt(repo_row[0] if repo_row and repo_row[0] else "")
+                conn.execute(
+                    "INSERT INTO decision_gates (gate_id, run_id, task_id, source, repo_or_channel, "
+                    "title, question, options_json, status, created_at) "
+                    "VALUES (?, ?, ?, 'worker_failure', ?, ?, ?, ?, 'pending', ?)",
+                    (gate_id, clean_run_id, scope_task, repo_or_channel, title, question,
+                     json.dumps(['approved', 'rejected', 'resolved']), now),
+                )
+                self._recompute_run_status_in_tx(conn, clean_run_id, now)
+            return {"rounds": count, "gate_id": gate_id}
 
         return self._run_write(_tx)
 

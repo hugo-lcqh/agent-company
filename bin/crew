@@ -28,8 +28,6 @@ LEDGER_DB = (
     if os.environ.get("CREW_LEDGER_DB", "").strip()
     else RUNS / "ledger.sqlite"
 )
-WRITES_RUNS = {"architect", "strategist"}
-MARKETING_ROLES = {"strategist", "seo_writer", "copywriter", "social", "designer", "qc"}
 CODEX_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
 SUBCOMMANDS = {"status", "needs-you", "gate", "health", "memory"}
 _CLEAN_ENV_ALLOWLIST = ("HOME", "PATH", "TERM", "USER", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME")
@@ -287,6 +285,12 @@ def run_codex(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
         cmd = ["codex", "exec", "-C", cwd, "--sandbox", sandbox_mode, "--skip-git-repo-check",
                "--ignore-user-config", "--ignore-rules", "-m", entry["model"], "-c", f"model_reasoning_effort={effort}",
                "--output-schema", schema, "-o", str(out)]
+        if entry.get("web_search") == "cached":
+            cmd += ["--web-search", "cached"]
+        else:
+            if "web_search" in entry and entry["web_search"] != "disabled":
+                print(f"crew: warning: unsupported web_search mode {entry['web_search']!r}", file=sys.stderr)
+            cmd += ["--web-search", "disabled"]
         if not readonly:
             for extra in dirs:
                 cmd += ["--add-dir", extra]
@@ -300,7 +304,9 @@ def run_agy(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
     # Default mode + --sandbox: headless accept-edits auto-denies every shell command (no tests), and auto mode is
     # not offered on every account. Note: agy's sandbox restricts the terminal only; crew's git-status check and
     # the worker contract enforce file scope.
-    cmd = ["agy", "-p", prompt, "--output-format", "json", "--json-schema", schema, "--sandbox", "--model", entry["model"]]
+    # Worker không được chạm MCP toàn cục (moretech-web, zalocrm).
+    cmd = ["agy", "-p", prompt, "--output-format", "json", "--json-schema", schema, "--sandbox",
+           "--settings", '{"permissions":{"deny":["mcp(*)"]}}', "--model", entry["model"]]
     if entry.get("effort"):  # most agy model IDs already carry their effort (e.g. -high) and reject --effort
         cmd += ["--effort", entry["effort"]]
     if not readonly:
@@ -315,16 +321,69 @@ def run_agy(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
     if result.get("status") == "ERROR":
         return None, result.get("error", run.stderr)
     manifest = result.get("structured_output") or result.get("response")
-    return (json.loads(manifest) if isinstance(manifest, str) else manifest), ""
+    try:
+        manifest = json.loads(manifest) if isinstance(manifest, str) else manifest
+    except ValueError:
+        manifest = None
+    if isinstance(manifest, dict) and manifest:
+        return manifest, ""
+    # agy reports SUCCESS with an empty/non-JSON response when a step fails mid-run (e.g. a denied write);
+    # the real reason is only in its transcript.
+    return None, (f"agy ended without a manifest (status={result.get('status')}); "
+                  f"last step error: {_agy_last_error(result.get('conversation_id')) or 'none recorded'}")
+
+
+AGY_BRAIN = Path("~/.gemini/antigravity-cli/brain").expanduser()
+_AGY_CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_MAX_AGY_TRANSCRIPT_BYTES = 5 * 1024 * 1024
+
+
+def _agy_last_error(conversation_id):
+    if not isinstance(conversation_id, str) or not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id):
+        return ""
+    try:
+        brain_root = AGY_BRAIN.resolve()
+        transcript = (AGY_BRAIN / conversation_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
+        if not transcript.is_relative_to(brain_root) or not transcript.is_file():
+            return ""
+        if transcript.stat().st_size > _MAX_AGY_TRANSCRIPT_BYTES:
+            return ""
+        lines = transcript.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, RuntimeError):
+        return ""
+    last = ""
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(step, dict) or step.get("status") != "ERROR":
+            continue
+        raw_content = step.get("content", "")
+        content = "" if raw_content is None else str(raw_content)
+        sanitized = run_ledger.sanitize_error_excerpt(content, max_len=MAX_ERROR_SCAN_CHARS)
+        last = " ".join(sanitized.split())
+    return last[-400:]
 
 
 ENGINES = {"codex": run_codex, "agy": run_agy}
 
 
 def usage(all_workers, all_chains):
-    print('usage: crew <role> "<brief>" [<role> "<brief>" ...]   (several pairs run in parallel, in the current '
+    print('usage: crew [--run <slug>] [--engine codex|agy] <role> "<brief>" [<role> "<brief>" ...]   (several pairs run in parallel, in the current '
           'directory)', file=sys.stderr)
-    for name, spec in all_workers.items():
+    last_dept = None
+    def department(item):
+        value = item[1].get("dept")
+        return value if isinstance(value, str) and value else "engineering"
+    for _, name in sorted((department((name, spec)), name) for name, spec in all_workers.items()):
+        spec = all_workers[name]
+        dept = department((name, spec))
+        if dept != last_dept:
+            print(f"\n{dept}:", file=sys.stderr)
+            last_dept = dept
         entries, chain_label = chain_for_role(name, spec, all_chains)
         first = entries[0]
         print(f"  {name:18} {chain_label:9} {first['engine']}/{first['model']:22} {spec['description']}",
@@ -345,6 +404,32 @@ def _same_location(path, other):
 def _is_reserved_run_name(name):
     name = name.casefold()
     return name in run_ledger._RUNS_DIR_OWNED_NAMES or name.startswith(run_ledger.DEFAULT_LEDGER_FILENAME)
+
+
+def _valid_run_id(value):
+    # The ledger rewrites unclean slugs, so accept only ones it keeps: write dir and run id must never diverge.
+    return (isinstance(value, str) and bool(PLANNER_SLUG_RE.fullmatch(value)) and not _is_reserved_run_name(value)
+            and run_ledger._sanitize_slug(value) == value)
+
+
+def _isolated(spec):
+    return spec.get("output") == "runs" and spec.get("dept") not in ("engineering", "marketing")
+
+
+def _isolated_write_dir(run_id, role):
+    if not _valid_run_id(run_id) or not _valid_run_id(role):
+        raise ValueError("isolated roles require a valid explicit run slug")
+    RUNS.mkdir(parents=True, exist_ok=True)
+    root = RUNS.resolve(strict=True)
+    parent = root / run_id
+    path = parent / role
+    for directory, expected in ((parent, root / run_id), (path, root / run_id / role)):
+        if directory.is_symlink():
+            raise ValueError(f"symlink is not allowed: {directory}")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink() or directory.resolve(strict=True) != expected:
+            raise ValueError(f"invalid isolated directory: {directory}")
+    return path
 
 
 def _planner_write_dir(brief, run_id):
@@ -371,11 +456,11 @@ def _planner_write_dir(brief, run_id):
     return path
 
 
-def build_workspace_note(cwd, role, readonly, write_dir=None):
-    if readonly or (role in WRITES_RUNS and write_dir is None):
+def build_workspace_note(cwd, role, readonly, write_dir=None, writes_runs=False):
+    if readonly or (writes_runs and write_dir is None):
         return f"Thư mục làm việc: {cwd} (vai trò CHỈ ĐỌC: tuyệt đối không tạo, sửa hay xoá bất kỳ file nào)."
-    if role in WRITES_RUNS:
-        return (f"Thư mục dự án: {cwd} (chỉ đọc để khảo sát; chỉ ghi đúng file kế hoạch/brief tại đường dẫn "
+    if writes_runs:
+        return (f"Thư mục dự án: {cwd} (chỉ đọc để khảo sát; chỉ ghi đúng file kết quả được giao tại đường dẫn "
                 f"được giao dưới {write_dir}, không sửa file trong thư mục dự án).")
     return f"Thư mục làm việc: {cwd} (mọi đường dẫn tương đối tính từ đây; chỉ tạo/sửa file trong phạm vi được giao)."
 
@@ -385,20 +470,31 @@ def _safe_gate_text(text, max_len, fallback):
     return cleaned if cleaned else fallback
 
 
-def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
+def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explicit_run=None, force_run=False):
     """Run one role through its chain; return (exit code, text for stdout)."""
     cwd = os.getcwd()
     spec = workers[role]
     readonly = bool(spec.get("readonly", False))
-    run_id, task_id = run_ledger.infer_run_and_task(
-        brief, role, cwd, f"{role}-{slot}", os.environ.get("CREW_RUN_ID")
-    )
-    write_dir = _planner_write_dir(brief, run_id) if role in WRITES_RUNS and not readonly else None
-    dirs = [str(write_dir)] if write_dir is not None else []
+    writes_runs = spec.get("output") == "runs"
+    explicit_run = explicit_run if explicit_run is not None else os.environ.get("CREW_RUN_ID", "")
+    valid_run = explicit_run if _valid_run_id(explicit_run) else ""
+    isolated = _isolated(spec)
+    run_id, task_id = run_ledger.infer_run_and_task(brief, role, cwd, f"{role}-{slot}", valid_run)
+    if isolated:
+        try:
+            write_dir = _isolated_write_dir(valid_run, role)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return 2, f"crew: cannot prepare isolated workspace for {role}: {exc}\n"
+    else:
+        write_dir = _planner_write_dir("" if force_run else brief, run_id) if writes_runs and not readonly else None
+    dirs = [str(write_dir)] if write_dir is not None and not isolated else []
+    worker_cwd = str(write_dir) if isolated else cwd
     schema = COMPANY / "schemas" / f"{role}.json"
     schema = str(schema if schema.exists() else COMPANY / "schemas/manifest.json")
     # Task first: Codex/Habblaud session lists title the worker by the prompt's opening words.
-    ws_note = build_workspace_note(cwd, role, readonly, write_dir)
+    ws_note = (f"Thư mục làm việc riêng: {worker_cwd}. Chỉ ghi file kết quả ở đây bằng đường dẫn tương đối; "
+               f"mọi nguồn khác chỉ đọc bằng đường dẫn tuyệt đối. Thư mục dự án: {cwd}.") if isolated else \
+        build_workspace_note(cwd, role, readonly, write_dir, writes_runs)
     prompt = f"{brief}\n\n{ws_note}\n\n---\n{spec['prompt']}\n\n{(COMPANY / 'contract.md').read_text(encoding='utf-8')}"
     timeout = seconds(os.environ.get("CREW_TIMEOUT", "45m"))
 
@@ -419,7 +515,8 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
         worktree_path = None
     spec_match = SPEC_PATH_RE.search(brief or "")
     spec_path = spec_match.group(1) if spec_match else None
-    run_kind = "marketing" if role in MARKETING_ROLES else "engineering"
+    dept = spec.get("dept", "engineering")
+    run_kind = dept if dept in ("engineering", "marketing") else "moretech_ops"
 
     safe_task_title = (
         run_ledger.sanitize_error_excerpt(brief.strip().splitlines()[0], max_len=120)
@@ -436,6 +533,12 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
             title=run_id,
             spec_path=spec_path,
         )
+        if readonly or role == "qa":
+            limit = _ledger_call(ledger.review_round_limit, run_id, role, task_id, dept == "engineering")
+            if isinstance(limit, dict) and limit.get("gate_id"):
+                gate_id = limit["gate_id"]
+                return 2, (f"crew: vai {role}, run {run_id}, {limit['rounds']} vòng chưa đạt; "
+                           f"gate {gate_id}; mở tiếp: crew gate resolve {gate_id} approved\n")
         _ledger_call(
             ledger.record_task_start,
             run_id,
@@ -473,10 +576,14 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
     winning_attempt_started = None
 
     for entry in entries_to_try:
+        if entry["engine"] == "codex":
+            entry = {key: value for key, value in entry.items() if key != "web_search"}
+            if "web_search" in spec:
+                entry["web_search"] = spec["web_search"]
         if os.environ.get("CREW_EFFORT") and entry["engine"] == "codex":
             entry = {**entry, "effort": os.environ["CREW_EFFORT"]}
         label = f"{entry['engine']}/{entry['model']}"
-        check_git = not (parallel_count > 1 and (readonly or role in WRITES_RUNS))
+        check_git = not (parallel_count > 1 and (readonly or writes_runs))
         before = git_state(cwd, scope_files) if check_git else None
         event(event="start", engine=entry["engine"], model=entry["model"], **task)
         att_started = time.time()
@@ -496,7 +603,7 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0):
         )
         timed_out = False
         try:
-            manifest, error = ENGINES[entry["engine"]](entry, prompt, schema, cwd, dirs, timeout, readonly=readonly)
+            manifest, error = ENGINES[entry["engine"]](entry, prompt, schema, worker_cwd, dirs, timeout, readonly=readonly)
         except subprocess.TimeoutExpired:
             timed_out = True
             manifest, error = None, f"timeout after {timeout}s"
@@ -897,11 +1004,15 @@ def _cmd_gate(argv):
     sub = parser.add_subparsers(dest="action", required=True)
     res_p = sub.add_parser("resolve")
     res_p.add_argument("gate_id")
-    res_p.add_argument("--decision", required=True, choices=sorted(run_ledger.VALID_GATE_RESOLUTIONS))
+    res_p.add_argument("decision_pos", nargs="?", choices=sorted(run_ledger.VALID_GATE_RESOLUTIONS))
+    res_p.add_argument("--decision", choices=sorted(run_ledger.VALID_GATE_RESOLUTIONS))
     res_p.add_argument("--note", default="")
     res_p.add_argument("--by", dest="resolved_by", default="owner")
     res_p.add_argument("--json", dest="as_json", action="store_true")
     ns = parser.parse_args(argv)
+    if bool(ns.decision) == bool(ns.decision_pos):
+        parser.error("provide exactly one decision, either positional or --decision")
+    ns.decision = ns.decision or ns.decision_pos
 
     try:
         db_path = _ledger_db_path()
@@ -1126,21 +1237,62 @@ def main():
     if args and args[0] in SUBCOMMANDS:
         sys.exit(run_subcommand(args[0], args[1:]))
     all_workers, all_chains = workers(), chains()
+    force_run = False
+    explicit_run = os.environ.get("CREW_RUN_ID", "")
+    engine_filter = None
+    while args and args[0] in ("--run", "--engine"):
+        flag = args[0]
+        if flag == "--run":
+            if force_run:
+                print("crew: --run cannot be repeated", file=sys.stderr)
+                sys.exit(2)
+            if len(args) < 2 or not _valid_run_id(args[1]):
+                print("crew: --run requires a valid, non-reserved slug", file=sys.stderr)
+                sys.exit(2)
+            force_run = True
+            explicit_run, args = args[1], args[2:]
+        else:
+            if engine_filter is not None:
+                print("crew: --engine cannot be repeated", file=sys.stderr)
+                sys.exit(2)
+            if len(args) < 2 or args[1] not in ENGINES:
+                print(f"crew: --engine requires one of: {', '.join(sorted(ENGINES))}", file=sys.stderr)
+                sys.exit(2)
+            engine_filter, args = args[1], args[2:]
     pairs = list(zip(args[::2], args[1::2]))
     if not args or len(args) % 2 or any(role not in all_workers for role, _ in pairs):
         usage(all_workers, all_chains)
+    if engine_filter is not None:
+        filtered_roles = {}
+        for role, _ in pairs:
+            if role in filtered_roles:
+                continue
+            entries, _ = chain_for_role(role, all_workers[role], all_chains)
+            kept = [entry for entry in entries if entry.get("engine") == engine_filter]
+            if not kept:
+                print(f"crew: no {engine_filter} entry in chain for role {role}", file=sys.stderr)
+                sys.exit(2)
+            filtered_roles[role] = kept
+        all_chains = {**all_chains, "roles": filtered_roles}
     try:
         _check_worker_cwd()
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"crew: refusing to run workers: {exc}", file=sys.stderr)
         sys.exit(2)
-    RUNS.mkdir(parents=True, exist_ok=True)
+    try:
+        RUNS.mkdir(parents=True, exist_ok=True)
+        for role, _ in pairs:
+            if _isolated(all_workers[role]):
+                _isolated_write_dir(explicit_run, role)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"crew: cannot prepare isolated workspace: {exc}", file=sys.stderr)
+        sys.exit(2)
     codes = []
     total = len(pairs)
     # One command for parallel work: dispatchers get a single result, and Codex rules match a plain `crew …` argv.
     with ThreadPoolExecutor(max_workers=total) as pool:
         futures = [
-            pool.submit(run_task, role, brief, all_workers, all_chains, total, idx)
+            pool.submit(run_task, role, brief, all_workers, all_chains, total, idx, explicit_run, force_run)
             for idx, (role, brief) in enumerate(pairs)
         ]
         for done in as_completed(futures):

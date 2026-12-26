@@ -23,6 +23,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -275,6 +276,380 @@ class _FakeHTTPResponse:
 
 
 class Phase2LedgerCliTestSuite(unittest.TestCase):
+    def test_review_round_limit_cli_and_resolution(self) -> None:
+        repo = _init_git_repo(self.tmp / "review_repo")
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        for task in ("R1", "R2", "R3"):
+            result = self._run_crew("--run", "review-run", "qa", f"Task {task} review", cwd=repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.fake_home / "shim_calls.jsonl").read_text().splitlines()
+        blocked = self._run_crew("--run", "review-run", "qa", "Task R4 review", cwd=repo)
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertEqual(len((self.fake_home / "shim_calls.jsonl").read_text().splitlines()), len(calls))
+        ledger = run_ledger.RunLedger(self.db_path)
+        gates = ledger.list_needs_you(status="pending", source="worker_failure")["items"]
+        gate = next(g for g in gates if g["title"] == "Giới hạn vòng soát: qa")
+        self.assertIn(f"crew gate resolve {gate['gate_id']} approved", blocked.stdout)
+        again = self._run_crew("--run", "review-run", "qa", "Task R5 review", cwd=repo)
+        self.assertEqual(again.returncode, 2)
+        gates = ledger.list_needs_you(status="pending", source="worker_failure")["items"]
+        self.assertEqual(sum(g["title"] == gate["title"] for g in gates), 1)
+        self.assertEqual(self._run_crew("gate", "resolve", gate["gate_id"], "rejected").returncode, 0)
+        self.assertEqual(self._run_crew("--run", "review-run", "qa", "Task R6 review", cwd=repo).returncode, 2)
+        gate = next(g for g in ledger.list_needs_you(status="pending", source="worker_failure")["items"]
+                    if g["title"] == "Giới hạn vòng soát: qa")
+        self.assertEqual(self._run_crew("gate", "resolve", gate["gate_id"], "approved").returncode, 0)
+        self.assertEqual(self._run_crew("--run", "review-run", "qa", "Task R7 review", cwd=repo).returncode, 0)
+
+    def test_review_parallel_counts_once_and_does_not_block_other_roles(self) -> None:
+        repo = _init_git_repo(self.tmp / "parallel_review_repo")
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        parallel = self._run_crew("--run", "parallel-run", "qa", "Task P1 review",
+                                  "qa", "Task P2 review", cwd=repo)
+        self.assertEqual(parallel.returncode, 0, parallel.stderr)
+        ledger = run_ledger.RunLedger(self.db_path)
+        self.assertEqual(ledger.review_round_limit("parallel-run", "qa", "P3", True)["rounds"], 1)
+        for task in ("P3", "P4"):
+            self.assertEqual(self._run_crew("--run", "parallel-run", "qa", f"Task {task} review",
+                                            cwd=repo).returncode, 0)
+        mixed = self._run_crew("--run", "parallel-run", "qa", "Task P5 review",
+                               "coder", "Task C1 work", cwd=repo)
+        self.assertEqual(mixed.returncode, 2)
+        self.assertEqual(ledger.get_task("parallel-run", "C1")["role"], "coder")
+
+    def test_review_round_scopes_and_resets(self) -> None:
+        ledger = run_ledger.RunLedger(self.db_path)
+
+        def attempt(run: str, task: str, pid: int, outcome: str = "ok") -> None:
+            ledger.record_task_start(run, task, "qa")
+            aid = ledger.record_attempt_start(run, task, "codex", "model", pid=pid)
+            ledger.record_attempt_finish(aid, outcome)
+
+        for pid in (1, 2, 3):
+            attempt("ops", "DOC1", pid)
+        attempt("ops", "DOC1", 3)
+        attempt("ops", "DOC1", 4, "failed")
+        self.assertEqual(ledger.review_round_limit("ops", "qa", "DOC1", False)["rounds"], 3)
+        self.assertEqual(ledger.review_round_limit("ops", "qa", "DOC2", False)["rounds"], 0)
+        ledger.record_task_finish("ops", "DOC1", "completed")
+        self.assertEqual(ledger.review_round_limit("ops", "qa", "DOC1", False)["rounds"], 0)
+        for pid in (10, 11, 12):
+            attempt("repo:old", f"T{pid}", pid)
+        conn = ledger._open_connection()
+        try:
+            conn.execute("UPDATE attempts SET finished_at = finished_at - 90000 WHERE run_id = ?", ("repo:old",))
+        finally:
+            conn.close()
+        self.assertEqual(ledger.review_round_limit("repo:old", "qa", "T13", True)["rounds"], 0)
+        attempt("ops", "DOC1", 5)
+        self.assertEqual(ledger.review_round_limit("ops", "qa", "DOC1", False)["rounds"], 1)
+
+    def _run_concurrent_crew(
+        self,
+        invocations: list[tuple[list[str], Path]],
+        extra_env: dict[str, str] | None = None,
+    ) -> list[tuple[int, str, str]]:
+        """Launch multiple `bin/crew` OS processes simultaneously via pipe barrier (no sleep)."""
+        starter = textwrap.dedent(
+            """\
+            import os, sys
+            ready_fd = int(sys.argv[1])
+            go_fd = int(sys.argv[2])
+            os.write(ready_fd, b"1")
+            os.close(ready_fd)
+            os.read(go_fd, 1)
+            os.close(go_fd)
+            os.execv(sys.executable, [sys.executable, "-B", *sys.argv[3:]])
+            """
+        )
+        go_r, go_w = os.pipe()
+        ready_pipes: list[tuple[int, int]] = []
+        procs: list[subprocess.Popen[str]] = []
+        env = self._base_env(extra=extra_env)
+        try:
+            for args, cwd in invocations:
+                r_fd, w_fd = os.pipe()
+                ready_pipes.append((r_fd, w_fd))
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", starter, str(w_fd), str(go_r), str(CREW_BIN), *args],
+                    cwd=str(cwd),
+                    env=env,
+                    pass_fds=(w_fd, go_r),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                os.close(w_fd)
+                procs.append(proc)
+            os.close(go_r)
+            go_r = -1
+            for r_fd, _ in ready_pipes:
+                self.assertEqual(os.read(r_fd, 1), b"1")
+                os.close(r_fd)
+            ready_pipes.clear()
+            os.close(go_w)
+            go_w = -1
+            results: list[tuple[int, str, str]] = []
+            for proc in procs:
+                stdout, stderr = proc.communicate(timeout=30)
+                results.append((proc.returncode, stdout, stderr))
+            return results
+        finally:
+            for fd in (go_r, go_w):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            for r_fd, _ in ready_pipes:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_review_round_limit_concurrent_crew_processes(self) -> None:
+        repo = _init_git_repo(self.tmp / "conc_review_repo")
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        for task in ("R1", "R2", "R3"):
+            res = self._run_crew("--run", "conc-limit", "qa", f"Task {task} review", cwd=repo)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
+
+        # Race two OS `bin/crew` processes at round 4: both must block on the exact same single gate.
+        pair_blocked = self._run_concurrent_crew(
+            [
+                (["--run", "conc-limit", "qa", "Task R4A review"], repo),
+                (["--run", "conc-limit", "qa", "Task R4B review"], repo),
+            ]
+        )
+        gate_ids: list[str] = []
+        for rc, stdout, stderr in pair_blocked:
+            self.assertEqual(rc, 2, stderr)
+            lines = [ln for ln in stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, stdout)
+            match = re.search(r"gate (gate_[a-f0-9]+); mở tiếp: crew gate resolve (gate_[a-f0-9]+) approved", lines[0])
+            self.assertIsNotNone(match, lines[0])
+            self.assertEqual(match.group(1), match.group(2))
+            gate_ids.append(match.group(1))
+        self.assertEqual(gate_ids[0], gate_ids[1])
+        self.assertEqual(
+            len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines()),
+            calls_before,
+        )
+        ledger = run_ledger.RunLedger(self.db_path)
+        pending = [
+            g for g in ledger.list_needs_you(status="pending", source="worker_failure")["items"]
+            if g["run_id"] == "conc-limit" and g["title"] == "Giới hạn vòng soát: qa"
+        ]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["gate_id"], gate_ids[0])
+
+        # Two concurrent OS `bin/crew` processes (distinct PIDs) at round 0 count as 2 rounds.
+        pair_ok = self._run_concurrent_crew(
+            [
+                (["--run", "conc-two", "qa", "Task C1 review"], repo),
+                (["--run", "conc-two", "qa", "Task C2 review"], repo),
+            ]
+        )
+        for rc, _, stderr in pair_ok:
+            self.assertEqual(rc, 0, stderr)
+            self.assertNotIn("database is locked", stderr.lower())
+            self.assertNotIn("ledger warning", stderr.lower())
+        self.assertEqual(ledger.review_round_limit("conc-two", "qa", "C3", True)["rounds"], 2)
+
+    def test_review_round_limit_completed_then_rerun_and_non_eng_cli(self) -> None:
+        repo = _init_git_repo(self.tmp / "rerun_ops_repo")
+        # Non-engineering readonly role (`business_reviewer`, dept=operations): counts by (run_id, role, task_id).
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        for _ in range(2):
+            res = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        # Round 3 completes DOC1 -> resets counter and persists pass marker on attempt.
+        self._set_shim_rules([{"action": "ok", "status": "completed"}])
+        res3 = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+
+        # Re-running the completed DOC1 clears tasks.completed_at; failing again must start counting from 1, not 4.
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        for expected_rounds in (1, 2, 3):
+            res = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            ledger = run_ledger.RunLedger(self.db_path)
+            if expected_rounds < 3:
+                self.assertEqual(
+                    ledger.review_round_limit("ops-rerun", "business_reviewer", "DOC1", False)["rounds"],
+                    expected_rounds,
+                )
+
+        calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
+        blocked = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertEqual(
+            len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines()),
+            calls_before,
+        )
+        # Another document (DOC2) in the same operations run must not be blocked.
+        doc2 = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC2 review", cwd=repo)
+        self.assertEqual(doc2.returncode, 0, doc2.stderr)
+
+        # Resolving the gate as `resolved` (not only `approved`) must also reset the counter.
+        ledger = run_ledger.RunLedger(self.db_path)
+        gate = next(
+            g for g in ledger.list_needs_you(status="pending", source="worker_failure")["items"]
+            if g["title"] == "Giới hạn vòng soát: business_reviewer/DOC1"
+        )
+        self.assertEqual(self._run_crew("gate", "resolve", gate["gate_id"], "resolved").returncode, 0)
+        unblocked = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
+        self.assertEqual(unblocked.returncode, 0, unblocked.stderr)
+
+        # Engine failures on readonly role (`security_reviewer`) must never count as review rounds.
+        self._set_custom_chains({"review": [{"engine": "codex", "model": "rev-m"}]})
+        self._set_shim_rules([{"action": "fail", "stderr": "HTTP 429 usage limit\n"}])
+        for idx in range(3):
+            fail_res = self._run_crew("--run", "eng-err", "security_reviewer", f"Task S{idx} audit", cwd=repo)
+            self.assertEqual(fail_res.returncode, 1)
+        self._set_shim_rules([{"action": "ok", "status": "completed"}])
+        ok_res = self._run_crew("--run", "eng-err", "security_reviewer", "Task S3 audit", cwd=repo)
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
+    def test_review_round_limit_repo_24h_window_cli(self) -> None:
+        repo = _init_git_repo(self.tmp / "repo_24h")
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        # Inferred `repo:...` run (no --run, no CREW_RUN_ID, no spec slug)
+        for task in ("W1", "W2", "W3"):
+            res = self._run_crew("qa", f"Task {task} check", cwd=repo)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        blocked_fresh = self._run_crew("qa", "Task W4 check", cwd=repo)
+        self.assertEqual(blocked_fresh.returncode, 2, blocked_fresh.stderr)
+
+        ledger = run_ledger.RunLedger(self.db_path)
+        repo_runs = [r["run_id"] for r in ledger.list_runs_status(include_completed=True)["runs"] if r["run_id"].startswith("repo:")]
+        self.assertEqual(len(repo_runs), 1)
+        conn = ledger._open_connection()
+        try:
+            conn.execute("UPDATE attempts SET finished_at = finished_at - 90000 WHERE run_id = ?", (repo_runs[0],))
+        finally:
+            conn.close()
+        # After 24h, `repo:` rounds expire so CLI allows QA again.
+        allowed_after_24h = self._run_crew("qa", "Task W5 check", cwd=repo)
+        self.assertEqual(allowed_after_24h.returncode, 0, allowed_after_24h.stderr)
+
+        # Explicit non-`repo:` run does NOT expire after 24h.
+        for task in ("E1", "E2", "E3"):
+            self.assertEqual(self._run_crew("--run", "explicit-24h", "qa", f"Task {task} check", cwd=repo).returncode, 0)
+        conn = ledger._open_connection()
+        try:
+            conn.execute("UPDATE attempts SET finished_at = finished_at - 90000 WHERE run_id = ?", ("explicit-24h",))
+        finally:
+            conn.close()
+        still_blocked = self._run_crew("--run", "explicit-24h", "qa", "Task E4 check", cwd=repo)
+        self.assertEqual(still_blocked.returncode, 2, still_blocked.stderr)
+
+    def test_review_round_limit_ledger_errors_do_not_block(self) -> None:
+        repo = _init_git_repo(self.tmp / "bad_ledger_repo")
+        self._set_shim_rules([{"action": "ok", "status": "completed"}])
+
+        corrupt_db = self.tmp / "corrupt.sqlite"
+        corrupt_db.write_bytes(b"not a valid sqlite file")
+
+        broken_schema_db = self.tmp / "broken_schema.sqlite"
+        run_ledger.RunLedger(broken_schema_db)
+        conn = sqlite3.connect(str(broken_schema_db))
+        try:
+            conn.execute("DROP TABLE decision_gates")
+            conn.commit()
+        finally:
+            conn.close()
+
+        sentinel = self.tmp / "qa_symlink_target.sqlite"
+        sentinel.write_bytes(b"KEEP")
+        sym_db = self.tmp / "qa_sym.sqlite"
+        sym_db.symlink_to(sentinel)
+
+        for label, bad_db in (("corrupt", corrupt_db), ("broken_schema", broken_schema_db), ("symlink", sym_db)):
+            with self.subTest(case=label):
+                res = self._run_crew(
+                    "--run", f"bad-{label}", "qa", f"Task B-{label} review",
+                    cwd=repo,
+                    extra_env={"CREW_LEDGER_DB": str(bad_db)},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("manifest=ok", res.stdout)
+                self.assertIn("ledger warning", res.stderr)
+        self.assertEqual(sentinel.read_bytes(), b"KEEP")
+
+    def test_review_round_limit_failed_attempt_cannot_spoof_completed_mark(self) -> None:
+        repo = _init_git_repo(self.tmp / "spoof_mark_repo")
+        self._set_custom_chains({"think": [{"engine": "codex", "model": "qa-m"}]})
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        for task in ("S1", "S2"):
+            self.assertEqual(self._run_crew("--run", "spoof-run", "qa", f"Task {task} review", cwd=repo).returncode, 0)
+        # Engine failure whose stderr happens to equal the internal `_PASSED_MARK` must NOT reset rounds.
+        self._set_shim_rules([{"action": "fail", "stderr": "task_completed\n"}])
+        self.assertEqual(self._run_crew("--run", "spoof-run", "qa", "Task S3E review", cwd=repo).returncode, 1)
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        self.assertEqual(self._run_crew("--run", "spoof-run", "qa", "Task S4 review", cwd=repo).returncode, 0)
+        calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
+        blocked = self._run_crew("--run", "spoof-run", "qa", "Task S5 review", cwd=repo)
+        self.assertEqual(blocked.returncode, 2, f"Engine failure stderr reset review rounds: {blocked.stdout}\n{blocked.stderr}")
+        self.assertEqual(
+            len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines()),
+            calls_before,
+        )
+
+    def test_review_round_limit_pii_task_id_and_repo_path_cli(self) -> None:
+        repo = _init_git_repo(self.tmp / "client_0912345678_repo")
+        self._set_shim_rules([{"action": "ok", "status": "partial"}])
+        for _ in range(3):
+            res = self._run_crew(
+                "--run", "ops-pii-cli", "business_reviewer", "Task 0987654321 review", cwd=repo
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
+        blocked = self._run_crew(
+            "--run", "ops-pii-cli", "business_reviewer", "Task 0987654321 review", cwd=repo
+        )
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertEqual(
+            len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines()),
+            calls_before,
+        )
+        # Another task in the same run (even with a phone number) must still count independently.
+        other = self._run_crew(
+            "--run", "ops-pii-cli", "business_reviewer", "Task 0911223344 review", cwd=repo
+        )
+        self.assertEqual(other.returncode, 0, other.stderr)
+
+        ledger = run_ledger.RunLedger(self.db_path)
+        task_row = ledger.get_task("ops-pii-cli", "0987654321")
+        self.assertIsNotNone(task_row)
+        gates = [
+            g for g in ledger.list_needs_you(status="pending", source="worker_failure")["items"]
+            if g["run_id"] == "ops-pii-cli"
+        ]
+        self.assertEqual(len(gates), 1)
+        gate = gates[0]
+        self.assertEqual(gate["task_id"], task_row["task_id"])
+        self.assertNotIn("0987654321", gate["title"])
+        self.assertIn("[REDACTED:vn_phone]", gate["title"])
+        self.assertNotIn("0912345678", gate["repo_or_channel"])
+        self.assertIn("[REDACTED:vn_phone]", gate["repo_or_channel"])
+
+        self.assertEqual(self._run_crew("gate", "resolve", gate["gate_id"], "approved").returncode, 0)
+        reopened = self._run_crew(
+            "--run", "ops-pii-cli", "business_reviewer", "Task 0987654321 review", cwd=repo
+        )
+        self.assertEqual(reopened.returncode, 0, reopened.stderr)
+
     def setUp(self) -> None:
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(os.path.realpath(self.tmp_obj.name))
