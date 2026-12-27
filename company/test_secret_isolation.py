@@ -58,6 +58,7 @@ class SecretIsolationTestSuite(unittest.TestCase):
             "CREW_RUNS_DIR": str(self.runs_dir),
             "CREW_LEDGER_DB": str(self.runs_dir / "ledger.sqlite"),
             "CREW_TRUSTED_HOOKS_PATH": str(self.runs_dir / "trusted_hooks.json"),
+            "CREW_QUOTA_LIMIT": "0",
         }))
         os.environ.pop("CREW_WORKER", None)
         self.repo = self.tmp / "demo-repo"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""crew <role> "<brief>" [<role> "<brief>" ...] — run company workers through an official agent CLI (Codex / Antigravity).
+"""crew <role>[:<level>] "<brief>" ... — run company workers through Codex or Antigravity.
 
 Each role has a chain of {engine, model, effort}; the first entry that returns a manifest wins.
 Exhausted engines enter a short local cooldown so back-to-back tasks skip known-dead quotas immediately.
@@ -7,6 +7,7 @@ A failed entry falls through to the next only if its target git scope remains un
 Prints one compact manifest line (evidence moved to a file), then one status line.
 """
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -18,6 +19,8 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, contextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 COMPANY = Path(os.environ.get("CREW_COMPANY_DIR", "~/.claude/company")).expanduser()
@@ -29,7 +32,9 @@ LEDGER_DB = (
     else RUNS / "ledger.sqlite"
 )
 CODEX_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
-SUBCOMMANDS = {"status", "needs-you", "gate", "health", "memory"}
+SUBCOMMANDS = {"status", "needs-you", "gate", "health", "memory", "quota"}
+LEVEL_CHAINS = {"light": "fast", "normal": "code", "hard": "hard", "check": "check", "critical": "review"}
+AGY_USAGE_FILE = "agy-usage.json"
 _CLEAN_ENV_ALLOWLIST = ("HOME", "PATH", "TERM", "USER", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME")
 _FORBIDDEN_WORKER_ENV_RE = re.compile(
     r"(?:KEY|SECRET|TOKEN|PASSWORD|^POSTIZ_|^ZALO)",
@@ -42,7 +47,7 @@ FILES_CLAUSE_RE = re.compile(
 )
 SPEC_PATH_RE = re.compile(r"spec\s*:\s*([^\s)\"']+company-runs/[^\s)\"']+\.md)", re.IGNORECASE)
 PLANNER_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
-COOLDOWN_LOCK = threading.Lock()
+QUOTA_LOCK = threading.Lock()
 
 _REPO_COMPANY = Path(__file__).resolve().parent.parent / "company"
 for _path_entry in (str(_REPO_COMPANY), str(COMPANY)):
@@ -62,6 +67,180 @@ def _ledger_db_path():
     if env_db:
         return Path(env_db).expanduser()
     return LEDGER_DB
+
+
+def _codex_home():
+    return Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+
+
+def _codex_login_time():
+    try:
+        return (_codex_home() / "auth.json").stat().st_mtime
+    except OSError:
+        return 0
+
+
+def codex_usage(*, with_resets=False):
+    """Return the current account's (5h, weekly) used percentages, optionally with reset timestamps."""
+    home, now = _codex_home(), time.time()
+    login = _codex_login_time()
+    latest, best = "", ((None, None), (None, None))
+    try:
+        days = sorted((home / "sessions").glob("[0-9]*/[0-9]*/[0-9]*"))[-2:]
+        logs = sorted((p for day in days for p in day.glob("rollout-*.jsonl")), key=lambda p: p.stat().st_mtime)[-20:]
+    except OSError:
+        logs = []
+    for path in logs:
+        try:
+            if time.mktime(time.strptime(path.name[8:27], "%Y-%m-%dT%H-%M-%S")) < login:
+                continue  # phiên mở trước lần đăng nhập này: có thể là tài khoản khác
+            with path.open("rb") as f:
+                f.seek(max(0, path.stat().st_size - 256 * 1024))
+                lines = f.read().splitlines()
+        except (OSError, ValueError):
+            continue
+        for line in reversed(lines):
+            try:
+                data = json.loads(line) if b'"token_count"' in line else {}
+                limits = data["payload"]["rate_limits"]
+                windows = limits.get("primary"), limits.get("secondary")
+                if any(windows) and isinstance(data["timestamp"], str):
+                    sample = tuple(
+                        (float(w["used_percent"]), _reset_iso(w["resets_at"]))
+                        if w and w["resets_at"] > now else (0, None) if w else (None, None)
+                        for w in windows
+                    )
+                    if any(used is not None and not 0 <= used <= 100 for used, _ in sample):
+                        continue
+                    if data["timestamp"] > latest:
+                        latest, best = data["timestamp"], sample
+                    break
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+                pass  # dòng cắt cụt hoặc không kèm số quota: lùi về dòng trước
+    return best if with_resets else tuple(used or 0 for used, _ in best)
+
+
+def _reset_iso(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _local_time(iso):
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%H:%M %d/%m")
+    except (ValueError, OverflowError, OSError):
+        return iso
+
+
+def _quota_limit():
+    try:
+        limit = float(os.environ.get("CREW_QUOTA_LIMIT", "95"))
+        return max(0, limit) if math.isfinite(limit) else 95
+    except ValueError:
+        return 95
+
+
+def _quota_group(engine, model):
+    if engine == "codex":
+        return "codex"
+    return "claude" if model.lower().startswith(("claude", "gpt")) else "gemini"
+
+
+def _quota_cost(group, model):
+    if group == "claude":
+        return 30
+    for name, cost in (("astra", 20), ("sol", 9), ("terra", 4), ("neon", 10)):
+        if name in model.lower():
+            return cost
+    return 5
+
+
+def _running_quota():
+    running = {"codex": [], "gemini": [], "claude": []}
+    path = _ledger_db_path()
+    if not path.exists():
+        return running
+    try:
+        _validate_cli_db_path(path)
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+            # Giới hạn 6 giờ: dòng mồ côi cũ có thể trùng pid của một tiến trình khác.
+            attempts = db.execute("SELECT pid, engine, model FROM attempts WHERE outcome='running' AND pid > 0 "
+                                  "AND started_at > ?", (time.time() - 6 * 3600,)).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return running
+    for pid, engine, model in attempts:
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            pass  # A PID we cannot signal is still alive.
+        except (OSError, TypeError, OverflowError):
+            continue
+        if engine in ENGINES:
+            group = _quota_group(engine, model)
+            running[group].append(_quota_cost(group, model))
+    return running
+
+
+@contextmanager
+def _quota_lock():
+    with QUOTA_LOCK:
+        fd = None
+        try:
+            RUNS.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(RUNS / ".quota.lock", flags, 0o600)
+            for _ in range(120):  # 12 giây, dài hơn agy usage: một crew bị treo không được làm treo mọi crew khác.
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+        except OSError:
+            pass  # Preserve in-process reservations if the shared lock is unavailable.
+        try:
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+def agy_usage():
+    """Read the lowest remaining limit and its reset for each Antigravity quota group."""
+    cache = RUNS / AGY_USAGE_FILE
+    try:
+        if not cache.is_symlink() and cache.is_file() and 0 <= time.time() - cache.stat().st_mtime < 60:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and all(
+                group in ("gemini", "claude") and isinstance(window, list) and len(window) == 2
+                and isinstance(window[0], (int, float)) and 0 <= window[0] <= 100
+                and (window[1] is None or isinstance(window[1], str) and window[1].isprintable())
+                for group, window in data.items()
+            ):
+                return data
+    except (OSError, ValueError):
+        pass
+    usage = {}
+    try:
+        run = subprocess.run(["agy", "usage"], stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=10, env=clean_env(), check=True)
+        for line in run.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) != 4 or not fields[1].strip().casefold().endswith("limit remaining"):
+                continue
+            name, _, percent, reset = (field.strip() for field in fields)
+            group = "claude" if "claude" in name.casefold() else "gemini" if "gemini" in name.casefold() else None
+            if group is None or not re.fullmatch(r"\d+(?:\.\d+)?%", percent) or float(percent[:-1]) > 100:
+                continue
+            try:
+                reset = _reset_iso(datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp())
+            except (ValueError, OverflowError, OSError):
+                reset = None
+            remaining = float(percent[:-1])
+            if group not in usage or remaining < usage[group][0]:
+                usage[group] = (remaining, reset)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # Unknown quota leaves the group eligible.
+    _write_run_json(cache, usage)
+    return usage
 
 
 def _ledger_call(fn, *args, **kwargs):
@@ -117,7 +296,11 @@ def chains():
     return merged
 
 
-def chain_for_role(role, spec, all_chains):
+def chain_for_role(role, spec, all_chains, level=None):
+    level = "critical" if role == "security_reviewer" else level
+    if level:
+        name = LEVEL_CHAINS[level]
+        return all_chains[name], name
     roles_map = all_chains.get("roles")
     if isinstance(roles_map, dict) and isinstance(roles_map.get(role), list) and roles_map[role]:
         return roles_map[role], f"*{role}"
@@ -125,6 +308,13 @@ def chain_for_role(role, spec, all_chains):
     if isinstance(direct, list) and direct:
         return direct, f"*{role}"
     return all_chains[spec["chain"]], spec["chain"]
+
+
+def _engine_entries(entries, engine):
+    if engine is None:
+        return list(entries)
+    return [entry for entry in entries if entry["engine"] == engine
+            and (engine != "agy" or _quota_group(engine, entry["model"]) == "gemini")]
 
 
 def seconds(text):
@@ -144,67 +334,84 @@ def parse_cooldown_seconds(error_text):
 
 def read_cooldowns(now=None):
     now = time.time() if now is None else now
-    with COOLDOWN_LOCK:
-        try:
-            raw = json.loads(COOLDOWNS.read_text(encoding="utf-8")) if COOLDOWNS.is_file() else {}
-        except (OSError, ValueError):
-            return {}
-        return {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("until", 0) > now}
+    try:
+        raw = json.loads(COOLDOWNS.read_text(encoding="utf-8")) if COOLDOWNS.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(v, dict)
+            and isinstance(v.get("until"), (int, float)) and now < v["until"] <= 253402300799}
 
 
-def record_cooldown(label, duration, reason="", now=None, outcome=None):
-    if duration <= 0:
-        return
+def _write_run_json(path, data):
+    tmp = None
+    try:
+        RUNS.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=RUNS, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink()
+
+
+def record_cooldown(label, duration, reason="", now=None, outcome=None, *, at=None):
     now = time.time() if now is None else now
-    with COOLDOWN_LOCK:
-        try:
-            RUNS.mkdir(parents=True, exist_ok=True)
-            raw = json.loads(COOLDOWNS.read_text(encoding="utf-8")) if COOLDOWNS.is_file() else {}
-        except (OSError, ValueError):
-            raw = {}
-        active = {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("until", 0) > now}
-        entry_data = {"until": round(now + duration, 1), "reason": reason[:160]}
+    with _quota_lock():
+        if outcome in ("quota_exceeded", "account_blocked"):
+            with suppress(OSError):
+                (RUNS / AGY_USAGE_FILE).unlink(missing_ok=True)
+        if duration <= 0:
+            return
+        active = read_cooldowns(now)
+        entry_data = {"until": round(now + duration, 1), "at": now if at is None else at, "reason": reason[:160]}
         if outcome:
             entry_data["outcome"] = outcome
         active[label] = entry_data
-        try:
-            fd, tmp = tempfile.mkstemp(prefix=".cooldowns-", dir=str(RUNS))
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(active, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, COOLDOWNS)
-        except OSError:
-            pass
+        _write_run_json(COOLDOWNS, active)
 
 
-def clear_cooldown(label):
-    with COOLDOWN_LOCK:
-        if not COOLDOWNS.is_file():
+def clear_cooldown(label, *, before=None):
+    with _quota_lock():
+        active = read_cooldowns()
+        info = active.get(label)
+        if info is None or (before is not None and isinstance(info.get("at"), (int, float)) and info["at"] > before):
             return
-        try:
-            raw = json.loads(COOLDOWNS.read_text(encoding="utf-8"))
-            if label in raw:
-                raw.pop(label, None)
-                COOLDOWNS.write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
-        except (OSError, ValueError):
-            pass
+        del active[label]
+        _write_run_json(COOLDOWNS, active)
 
 
-def order_chain_with_cooldowns(chain_entries, role, task_meta, now=None, skipped_out=None):
+def order_chain_with_cooldowns(chain_entries, role, task_meta, now=None, skipped_out=None, *, available=None,
+                               reported=None, probe=True):
     """Return entries to attempt. Skips cooled-down engines unless every entry is cooled down (half-open probe)."""
     now = time.time() if now is None else now
     active = read_cooldowns(now)
     if not active:
         return list(chain_entries)
+    login = _codex_login_time()
     ready, cooled = [], []
     for entry in chain_entries:
         label = f"{entry['engine']}/{entry['model']}"
         info = active.get(label)
+        group = _quota_group(entry["engine"], entry["model"])
+        if info and group == "codex" and isinstance(info.get("at"), (int, float)) and info["at"] < login:
+            info = None
+        if (info and group != "codex" and info.get("outcome") == "quota_exceeded"
+                and available and available.get(group, -1) >= _quota_cost(group, entry["model"])):
+            info = None
         if info:
             cooled.append((info["until"], entry, label))
         else:
             ready.append(entry)
-    if ready:
+    if ready or not probe:
         for until, entry, label in cooled:
+            if reported is not None:
+                if label in reported:
+                    continue
+                reported.add(label)
             rem = max(1, int(until - now))
             print(f"crew: {role} {label} skipped (cooldown {rem}s remaining)", file=sys.stderr)
             event(event="cooldown_skip", engine=label.split("/")[0], model=label.split("/", 1)[1],
@@ -216,6 +423,48 @@ def order_chain_with_cooldowns(chain_entries, role, task_meta, now=None, skipped
     cooled.sort(key=lambda item: item[0])
     soonest_entry = cooled[0][1]
     return [soonest_entry]
+
+
+def _quota_snapshot(groups):
+    usage = {}
+    if "codex" in groups:
+        (five, short_reset), (week, weekly_reset) = codex_usage(with_resets=True)
+        windows = [(min(100, (100 - used) * scale), reset)
+                   for used, reset, scale in ((five, short_reset, 1), (week, weekly_reset, 6.3))
+                   if used is not None]
+        if windows:
+            usage["codex"] = min(windows, key=lambda window: window[0])
+    if groups - {"codex"}:
+        usage.update(agy_usage())
+    return usage
+
+
+def _pick_quota_entry(entries, available, reserve_codex):
+    skipped = []
+    for reserve in (30, 0) if reserve_codex else (0,):
+        for entry in entries:
+            group = _quota_group(entry["engine"], entry["model"])
+            cost = _quota_cost(group, entry["model"]) + (reserve if group == "codex" else 0)
+            if cost <= available[group]:
+                return entry, skipped
+            skipped.append(entry)
+    return None, skipped
+
+
+def _quota_unavailable(groups, usage, entries):
+    cooldowns = read_cooldowns()
+    details = []
+    for group in ("codex", "gemini", "claude"):
+        if group in groups:
+            remaining, reset = usage.get(group, (None, None))
+            until = [cooldowns[label]["until"] for entry in entries
+                     if _quota_group(entry["engine"], entry["model"]) == group
+                     and (label := f"{entry['engine']}/{entry['model']}") in cooldowns]
+            if reset is None and until:
+                reset = _reset_iso(min(until))
+            text = f"{remaining:g}%" if remaining is not None else "không rõ"
+            details.append(f"{group} còn {text}" + (f", có lại {_local_time(reset)}" if reset else ""))
+    return "quota " + "; ".join(details)
 
 
 def extract_scope_files(brief, cwd):
@@ -372,8 +621,9 @@ ENGINES = {"codex": run_codex, "agy": run_agy}
 
 
 def usage(all_workers, all_chains):
-    print('usage: crew [--run <slug>] [--engine codex|agy] <role> "<brief>" [<role> "<brief>" ...]   (several pairs run in parallel, in the current '
+    print('usage: crew [--run <slug>] [--engine codex|agy] <role>[:<level>] "<brief>" ...   (several pairs run in parallel, in the current '
           'directory)', file=sys.stderr)
+    print(f"levels: {', '.join(LEVEL_CHAINS)}", file=sys.stderr)
     last_dept = None
     def department(item):
         value = item[1].get("dept")
@@ -403,7 +653,8 @@ def _same_location(path, other):
 
 def _is_reserved_run_name(name):
     name = name.casefold()
-    return name in run_ledger._RUNS_DIR_OWNED_NAMES or name.startswith(run_ledger.DEFAULT_LEDGER_FILENAME)
+    return (name == AGY_USAGE_FILE or name in run_ledger._RUNS_DIR_OWNED_NAMES
+            or name.startswith(run_ledger.DEFAULT_LEDGER_FILENAME))
 
 
 def _valid_run_id(value):
@@ -470,10 +721,17 @@ def _safe_gate_text(text, max_len, fallback):
     return cleaned if cleaned else fallback
 
 
-def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explicit_run=None, force_run=False):
+def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explicit_run=None, force_run=False,
+             *, level=None, engine_filter=None):
     """Run one role through its chain; return (exit code, text for stdout)."""
     cwd = os.getcwd()
     spec = workers[role]
+    if role == "security_reviewer":
+        if level and level != "critical":
+            print(f"crew: {role}: bỏ qua mức {level}, dùng critical", file=sys.stderr)
+        level = "critical"
+    role_chain, chain_name = chain_for_role(role, spec, all_chains, level)
+    chain_entries = _engine_entries(role_chain, engine_filter)
     readonly = bool(spec.get("readonly", False))
     writes_runs = spec.get("output") == "runs"
     explicit_run = explicit_run if explicit_run is not None else os.environ.get("CREW_RUN_ID", "")
@@ -548,59 +806,80 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explici
             worktree_path=worktree_path,
         )
 
-    role_chain, _ = chain_for_role(role, spec, all_chains)
-    skipped_entries = []
-    entries_to_try = order_chain_with_cooldowns(role_chain, role, task, skipped_out=skipped_entries)
-    if ledger is not None:
-        for skipped_entry, rem in skipped_entries:
-            skip_att = _ledger_call(
-                ledger.record_attempt_start,
-                run_id,
-                task_id,
-                skipped_entry["engine"],
-                skipped_entry["model"],
-                effort=skipped_entry.get("effort"),
-                pid=os.getpid(),
-                cwd=cwd,
-            )
-            if skip_att:
-                _ledger_call(
-                    ledger.record_attempt_finish,
-                    skip_att,
-                    "cooldown_skip",
-                    duration_ms=0,
-                    error_excerpt=f"cooldown {rem}s remaining",
-                )
+    def start_attempt(entry, pid):
+        return _ledger_call(ledger.record_attempt_start, run_id, task_id, entry["engine"], entry["model"],
+                            effort=entry.get("effort"), pid=pid, cwd=cwd) if ledger is not None else None
+
+    def record_skip(entry, excerpt):
+        skip_att = start_attempt(entry, None)
+        if skip_att:
+            _ledger_call(ledger.record_attempt_finish, skip_att, "cooldown_skip", duration_ms=0, error_excerpt=excerpt)
 
     winning_attempt_id = None
     winning_attempt_started = None
-
-    for entry in entries_to_try:
-        if entry["engine"] == "codex":
-            entry = {key: value for key, value in entry.items() if key != "web_search"}
-            if "web_search" in spec:
-                entry["web_search"] = spec["web_search"]
-        if os.environ.get("CREW_EFFORT") and entry["engine"] == "codex":
-            entry = {**entry, "effort": os.environ["CREW_EFFORT"]}
+    groups = {_quota_group(entry["engine"], entry["model"]) for entry in chain_entries}
+    quota_limit = _quota_limit()
+    quota_skips = set()
+    quota_error = ""
+    waited = 0
+    attempted = False
+    cooldowns_reported = set()
+    entries_to_try = list(chain_entries)
+    while entries_to_try:
+        with _quota_lock():  # Selection and the ledger reservation must see the same capacity across workers.
+            usage, running, available = {}, {}, {}
+            try:
+                if quota_limit:
+                    usage, running = _quota_snapshot(groups), _running_quota()
+                    available = {group: quota_limit - 100 + usage.get(group, (100, None))[0] - sum(running[group])
+                                 for group in groups}
+            except Exception:  # Quota sources are advisory and may change independently of crew.
+                available = {}
+            cooldown_skips = []  # Xét lại mỗi vòng: cooldown có thể vừa hết hoặc vừa được crew khác ghi.
+            ready = order_chain_with_cooldowns(
+                entries_to_try, role, task, skipped_out=cooldown_skips,
+                available={group: available[group] for group in available if group in usage},
+                reported=cooldowns_reported, probe=not attempted,
+            )
+            for skipped_entry, rem in cooldown_skips:
+                record_skip(skipped_entry, f"cooldown {rem}s remaining")
+            if not ready:
+                break
+            entry, skipped = (_pick_quota_entry(ready, available, chain_name in ("fast", "code"))
+                              if available else (ready[0], []))
+            for missed in skipped:
+                key = missed["engine"], missed["model"]
+                if missed == entry or key in quota_skips:
+                    continue
+                quota_skips.add(key)
+                group = _quota_group(*key)
+                remaining = max(0, available[group] + 100 - quota_limit)
+                record_skip(missed, f"quota {group} còn khoảng {remaining:g}%")
+                event(event="quota_skip", engine=key[0], model=key[1], quota=remaining, **task)
+            if entry is not None:
+                entries_to_try.remove(entry)
+                attempted = True
+                if entry["engine"] == "codex":
+                    entry = {key: value for key, value in entry.items() if key != "web_search"}
+                    if "web_search" in spec:
+                        entry["web_search"] = spec["web_search"]
+                    if os.environ.get("CREW_EFFORT"):
+                        entry["effort"] = os.environ["CREW_EFFORT"]
+                att_started = time.time()
+                attempt_id = start_attempt(entry, os.getpid())
+        if entry is None:
+            if waited >= 1800 or not any(running[group] for group in groups):
+                quota_error = f"; {_quota_unavailable(groups, usage, chain_entries)}"
+                break
+            if not waited:
+                print(f"crew: {role} chờ quota", file=sys.stderr)
+            time.sleep(15)
+            waited += 15
+            continue
         label = f"{entry['engine']}/{entry['model']}"
         check_git = not (parallel_count > 1 and (readonly or writes_runs))
         before = git_state(cwd, scope_files) if check_git else None
-        event(event="start", engine=entry["engine"], model=entry["model"], **task)
-        att_started = time.time()
-        attempt_id = (
-            _ledger_call(
-                ledger.record_attempt_start,
-                run_id,
-                task_id,
-                entry["engine"],
-                entry["model"],
-                effort=entry.get("effort"),
-                pid=os.getpid(),
-                cwd=cwd,
-            )
-            if ledger is not None
-            else None
-        )
+        event(event="start", engine=entry["engine"], model=entry["model"], level=level, **task)
         timed_out = False
         try:
             manifest, error = ENGINES[entry["engine"]](entry, prompt, schema, worker_cwd, dirs, timeout, readonly=readonly)
@@ -613,7 +892,7 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explici
             used = label
             winning_attempt_id = attempt_id
             winning_attempt_started = att_started
-            clear_cooldown(label)
+            clear_cooldown(label, before=att_started)
             break
 
         att_duration_ms = max(0, int(round((time.time() - att_started) * 1000)))
@@ -627,9 +906,14 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explici
         try:
             fail_kind, cd_secs = engine_health.parse_cooldown_policy(raw_error_text, timed_out=timed_out)
         except ValueError as exc:
-            sys.exit(f"crew: {exc}")
-        if cd_secs > 0:
-            record_cooldown(label, cd_secs, reason=fail_kind, outcome=fail_kind)
+            print(f"crew: {exc}", file=sys.stderr)
+            fail_kind, cd_secs = engine_health.classify_failure(raw_error_text, timed_out=timed_out), 0
+        if fail_kind in ("quota_exceeded", "account_blocked"):
+            record_cooldown(label, cd_secs, reason=fail_kind, outcome=fail_kind, at=att_started)
+            group = _quota_group(entry["engine"], entry["model"])
+            blocked = {"gemini", "claude"} if group != "codex" and fail_kind == "account_blocked" else {group}
+            entries_to_try = [candidate for candidate in entries_to_try
+                              if _quota_group(candidate["engine"], candidate["model"]) not in blocked]
         print(f"crew: {role} {label} failed: {tail[:400]}", file=sys.stderr)
         event(event="fail", engine=entry["engine"], model=entry["model"], error=tail[:200],
               cooldown=cd_secs, **task)
@@ -710,7 +994,7 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explici
                     task_id=task_id,
                     artifact_ref=cwd,
                 )
-        return 1, f"crew: {role} manifest=missing (all engines failed)\n"
+        return 1, f"crew: {role} manifest=missing (all engines failed{quota_error})\n"
 
     safe_tid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(manifest.get("task_id", "task")))[:64]
     full = RUNS / "manifests" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{slot}-{role}-{safe_tid}.json"
@@ -819,8 +1103,11 @@ def run_task(role, brief, workers, all_chains, parallel_count=1, slot=0, explici
     event(event="end", status=str(manifest.get("status", "completed")), engine_failed=False, manifest_valid=valid,
           engine=used.split("/")[0], model=used.split("/", 1)[1], summary=safe_summary[:200],
           seconds=int(time.time() - started), **task)
+    first = role_chain[0]
+    recheck = (" recheck=yes" if level == "critical" and valid and manifest["status"] == "completed"
+               and used != f"{first['engine']}/{first['model']}" else "")
     return (0 if valid else 1), (json.dumps(compact, ensure_ascii=False, separators=(",", ":")) +
-                                 f"\ncrew: {role} {used} {int(time.time() - started)}s manifest={'ok' if valid else 'invalid'}\n")
+                                 f"\ncrew: {role} {used} {int(time.time() - started)}s manifest={'ok' if valid else 'invalid'}{recheck}\n")
 
 
 def _emit_cli_error(prefix, exc, as_json, *, status="error", extra=None, exit_code=2):
@@ -1100,6 +1387,94 @@ def _cmd_health(argv):
     return 0
 
 
+def _cockpit_quota():
+    root = Path("~/.cockpit_tools").expanduser()
+    summaries, history = (root / name for name in ("codex_accounts.sqlite", "codex-quota-history-v1.sqlite"))
+    for path in (summaries, history):
+        run_ledger._check_no_symlink_ancestors(path)
+        run_ledger._reject_symlink(path, "Cockpit quota DB")
+    with closing(sqlite3.connect(f"{summaries.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+        accounts = db.execute("SELECT account_id, email, plan_type FROM summaries").fetchall()
+    with closing(sqlite3.connect(f"{history.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+        samples = db.execute("""
+            WITH normalized AS (
+                SELECT account_id, short_remaining, weekly_remaining,
+                       CASE WHEN observed_at >= 1e11 THEN observed_at / 1000.0 ELSE observed_at END AS observed
+                FROM quota_samples WHERE typeof(observed_at) IN ('integer', 'real')
+            ), ranked AS (
+                SELECT account_id, short_remaining, weekly_remaining, observed,
+                       ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY observed DESC) AS position
+                FROM normalized
+            )
+            SELECT account_id, short_remaining, weekly_remaining, observed FROM ranked WHERE position = 1
+        """)
+        latest = {account_id: (short, week, observed) for account_id, short, week, observed in samples}
+
+    def percentage(value):
+        return value if isinstance(value, (int, float)) and 0 <= value <= 100 else None
+
+    report = []
+    now = time.time()
+    for account_id, email, plan in accounts:
+        match = re.fullmatch(r"([^@\s]+)@([^@\s]+)", email) if isinstance(email, str) and email.isprintable() else None
+        short, week, observed = latest.get(account_id, (None, None, None))
+        report.append({
+            "email": f"{match[1][:2]}***@{match[2]}" if match else "***",
+            "plan_type": plan if isinstance(plan, str) and plan.isprintable() else None,
+            "short_remaining": percentage(short),
+            "weekly_remaining": percentage(week),
+            "changed_seconds_ago": int(max(0, now - observed)) if observed is not None and math.isfinite(observed) else None,
+        })
+    return sorted(report, key=lambda account: account["weekly_remaining"] if account["weekly_remaining"] is not None else -1,
+                  reverse=True)
+
+
+def _cmd_quota(argv):
+    parser = argparse.ArgumentParser(prog="crew quota")
+    parser.add_argument("--json", action="store_true")
+    ns = parser.parse_args(argv)
+    (five, short_reset), (week, weekly_reset) = codex_usage(with_resets=True)
+    with _quota_lock():
+        usage = agy_usage()
+        running = _running_quota()
+    try:
+        cockpit = _cockpit_quota()
+    except (OSError, sqlite3.Error, ValueError):
+        cockpit = None
+
+    def window(remaining, reset):
+        return {"remaining": remaining, "resets_at": reset}
+
+    codex = {"5h": window(100 - five if five is not None else None, short_reset),
+             "weekly": window(100 - week if week is not None else None, weekly_reset),
+             "running": len(running["codex"])}
+    agy = {group: window(*usage.get(group, (None, None))) for group in ("gemini", "claude")}
+    if ns.json:
+        print(json.dumps({"codex": codex, "agy": agy, "cockpit": cockpit}, ensure_ascii=False))
+        return 0
+
+    def percent(value):
+        return f"{value:g}%" if value is not None else "không rõ"
+
+    def format_window(data):
+        reset = data["resets_at"]
+        return percent(data["remaining"]) + (f" (có lại {_local_time(reset)})" if reset else "")
+
+    print(f"Codex  5h {format_window(codex['5h'])}  tuần {format_window(codex['weekly'])}  đang chạy {codex['running']}")
+    print(f"Antigravity  Gemini {format_window(agy['gemini'])}  Claude {format_window(agy['claude'])}")
+    if not cockpit:
+        print("Cockpit Tools — không có dữ liệu quota.")
+    else:
+        print("Cockpit Tools")
+        for account in cockpit:
+            age = account["changed_seconds_ago"]
+            # Cockpit only stores a sample when the value changes, so this is not the time of the last check.
+            measured = f"đổi lần cuối {age / 3600:.1f} giờ trước" if age is not None else "chưa có số đo"
+            print(f"  {account['email']}  {account['plan_type'] or '?'}  5h {percent(account['short_remaining'])}"
+                  f"  tuần {percent(account['weekly_remaining'])}  {measured}")
+    return 0
+
+
 def _memory_root_path():
     env_runs = os.environ.get("CREW_RUNS_DIR", "").strip()
     if env_runs:
@@ -1212,6 +1587,7 @@ def run_subcommand(cmd, argv):
         "gate": _cmd_gate,
         "health": _cmd_health,
         "memory": _cmd_memory,
+        "quota": _cmd_quota,
     }
     return handlers[cmd](argv)
 
@@ -1259,21 +1635,22 @@ def main():
                 print(f"crew: --engine requires one of: {', '.join(sorted(ENGINES))}", file=sys.stderr)
                 sys.exit(2)
             engine_filter, args = args[1], args[2:]
-    pairs = list(zip(args[::2], args[1::2]))
-    if not args or len(args) % 2 or any(role not in all_workers for role, _ in pairs):
+    if not args or len(args) % 2:
         usage(all_workers, all_chains)
-    if engine_filter is not None:
-        filtered_roles = {}
-        for role, _ in pairs:
-            if role in filtered_roles:
-                continue
-            entries, _ = chain_for_role(role, all_workers[role], all_chains)
-            kept = [entry for entry in entries if entry.get("engine") == engine_filter]
-            if not kept:
+    pairs = []
+    for qualified, brief in zip(args[::2], args[1::2]):
+        role, sep, level = qualified.partition(":")
+        if sep and level not in LEVEL_CHAINS:
+            print(f"crew: invalid level {level!r}; use {', '.join(LEVEL_CHAINS)}", file=sys.stderr)
+            sys.exit(2)
+        if role not in all_workers:
+            usage(all_workers, all_chains)
+        if engine_filter is not None:
+            entries, _ = chain_for_role(role, all_workers[role], all_chains, level or None)
+            if not _engine_entries(entries, engine_filter):
                 print(f"crew: no {engine_filter} entry in chain for role {role}", file=sys.stderr)
                 sys.exit(2)
-            filtered_roles[role] = kept
-        all_chains = {**all_chains, "roles": filtered_roles}
+        pairs.append((role, brief, level or None))
     try:
         _check_worker_cwd()
     except (OSError, RuntimeError, ValueError) as exc:
@@ -1281,7 +1658,7 @@ def main():
         sys.exit(2)
     try:
         RUNS.mkdir(parents=True, exist_ok=True)
-        for role, _ in pairs:
+        for role, _, _ in pairs:
             if _isolated(all_workers[role]):
                 _isolated_write_dir(explicit_run, role)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -1292,8 +1669,9 @@ def main():
     # One command for parallel work: dispatchers get a single result, and Codex rules match a plain `crew …` argv.
     with ThreadPoolExecutor(max_workers=total) as pool:
         futures = [
-            pool.submit(run_task, role, brief, all_workers, all_chains, total, idx, explicit_run, force_run)
-            for idx, (role, brief) in enumerate(pairs)
+            pool.submit(run_task, role, brief, all_workers, all_chains, total, idx, explicit_run, force_run,
+                        level=level, engine_filter=engine_filter)
+            for idx, (role, brief, level) in enumerate(pairs)
         ]
         for done in as_completed(futures):
             code, text = done.result()

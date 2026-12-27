@@ -11,12 +11,24 @@ Worker: `crew <role> "<brief>"`, chạy trong thư mục repo (`crew` không tha
 
 Công cụ công ty: dùng MCP `company-tools` nếu có; không có MCP thì gọi `python3 ~/.claude/company/tools.py <tool> '<json-args>'`.
 
+## Chọn mức cho từng việc
+
+| Mức | Việc |
+| --- | --- |
+| `light` | Sửa nhỏ rõ chỗ, tài liệu |
+| `normal` | Tính năng, giao diện, test |
+| `hard` | Nhiều file hoặc lỗi chưa rõ nguyên nhân |
+| `check` | QA không đụng bảo mật |
+| `critical` | Bảo mật, tiền, dữ liệu khách, đăng nhập, kiến trúc |
+
+Chọn mức thấp nhất đủ làm tốt; việc `failed`/`partial` giao lại ở mức cao hơn. Tiền, dữ liệu khách, đăng nhập hoặc xoá dữ liệu luôn dùng `critical`. Trước đợt từ 3 việc trở lên, chạy `crew quota`. Không dùng `--engine codex` trừ khi người dùng yêu cầu vì tắt dự phòng. Thấy `recheck=yes`, giao lại đúng việc soát đó khi Codex có quota trước khi coi là đạt. Nêu skill worker phù hợp trong brief, ví dụ `code-review-and-quality` hoặc `security-and-hardening`.
+
 ## Quy trình
 
 0. `RUN=~/.cache/company-runs/<tên-repo>-<slug-ngắn>` (worker tự tạo thư mục khi ghi spec).
-1. **Chia việc:** `crew architect "Task PLAN. Lập kế hoạch, không cài đặt, cho yêu cầu: <nguyên văn yêu cầu của người dùng>. Spec ghi vào $RUN/spec.md."` Manifest trả về có danh sách `tasks` (id, role, goal, files, acceptance, test, depends_on).
+1. **Chia việc:** `crew architect:critical "Task PLAN. Lập kế hoạch, không cài đặt, cho yêu cầu: <nguyên văn yêu cầu của người dùng>. Spec ghi vào $RUN/spec.md."` Manifest trả về có danh sách `tasks` (id, role, level, goal, files, acceptance, test, depends_on).
 2. **Duyệt kế hoạch:** chỉ đọc `tasks` trong manifest, chưa đọc spec. Task quá to hoặc hai task song song chung file thì gọi architect chia lại. Việc rủi ro cao (dữ liệu thật, migration, xoá, bảo mật, credential) thì hỏi người dùng trước khi chạy.
-3. **Thực thi theo `depends_on`:** các task không phụ thuộc nhau và không chung file thì chạy song song trong **một** lệnh: `crew coder "Task T1 …" frontend "Task T2 …"`. Brief ngắn, trỏ tới spec thay vì chép lại nội dung. Brief mẫu:
+3. **Thực thi theo `depends_on`:** lấy `level` từ kế hoạch architect; các task không phụ thuộc nhau và không chung file thì chạy song song trong **một** lệnh: `crew coder:<mức> "Task T1 …" frontend:<mức> "Task T2 …"`. Brief ngắn, trỏ tới spec thay vì chép lại nội dung. Brief mẫu:
    `Task <id> (spec: $RUN/spec.md). Goal: ... Files: ... Acceptance: ... Test: ...`
    Thay đổi lớn cần cô lập: tạo worktree bằng `create_task_worktree` (tự áp dụng `.agent-company.json` `shared_directories` và `.worktreeinclude` qua APFS `cp -c`/fallback; giữ mặc định `setup_policy="skip"` và hỏi người dùng trước khi dùng `setup_policy="run"` hoặc `trust_setup=True`), chạy `crew` trong `worktree_path`, dọn bằng `cleanup_task_worktree` (`run_archive=False` mặc định).
    Kiểm tra và thu hồi worktree tồn đọng: dùng `list_task_worktrees`, sau đó chạy `reclaim_task_worktrees` với `dry_run=True` (mặc định) để xem trước ứng viên trước khi đặt `dry_run=False` (chỉ truyền `include_dirty=True` khi người dùng xác nhận bỏ thay đổi chưa commit).
@@ -25,7 +37,7 @@ Công cụ công ty: dùng MCP `company-tools` nếu có; không có MCP thì g�
    - `completed`, `manifest=ok` và khớp git → chạy task kế tiếp.
    - `partial`/`failed` → gọi lại cùng vai với brief sửa lỗi cụ thể (trích risks/next_action). Hỏng lần hai → gọi `debugger` tìm nguyên nhân gốc, rồi giao lại hoặc nhờ architect chia lại; chỉ tự đào sâu khi vẫn không được.
    - `blocked` hoặc `requires_decision: true` → hỏi người dùng.
-5. **Cổng chất lượng:** khi có code đổi, luôn chạy task `qa` rồi `security_reviewer`; thay đổi ảnh hưởng README/docs/cách cài đặt thì thêm task `docs_writer`. Sau đó tự chạy `run_engineering_gate` với lệnh test của plan và `git diff --stat`; chỉ đọc log khi fail. Nếu `qa` hoặc `security_reviewer` chưa đạt đủ 3 vòng liên tiếp, `crew` tự dừng trước khi gọi engine và mở một mục chờ; không tự chốt mục đó, phải báo người dùng.
+5. **Cổng chất lượng:** khi có code đổi, luôn chạy `qa:check` hoặc `qa:critical` theo `level` trong kế hoạch, rồi `security_reviewer`; thay đổi ảnh hưởng README/docs/cách cài đặt thì thêm task `docs_writer`. Sau đó tự chạy `run_engineering_gate` với lệnh test của plan và `git diff --stat`; chỉ đọc log khi fail. Nếu `qa` hoặc `security_reviewer` chưa đạt đủ 3 vòng liên tiếp, `crew` tự dừng trước khi gọi engine và mở một mục chờ; không tự chốt mục đó, phải báo người dùng.
 6. **Giao diện:** qa chạy test E2E headless nếu repo có sẵn. Chỉ mở trình duyệt của dispatcher để xem tận mắt khi thay đổi UI quan trọng hoặc người dùng yêu cầu.
 7. **Báo cáo:** tóm tắt, file đổi, test, rủi ro, việc chờ quyết định. Không commit/push trừ khi người dùng yêu cầu.
 

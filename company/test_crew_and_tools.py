@@ -11,12 +11,18 @@ import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
+import threading
 import time
+import tomllib
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -33,6 +39,7 @@ def run_state_env(runs_dir: Path):
         "CREW_RUNS_DIR": str(runs_dir),
         "CREW_LEDGER_DB": str(runs_dir / "ledger.sqlite"),
         "CREW_TRUSTED_HOOKS_PATH": str(runs_dir / "trusted_hooks.json"),
+        "CREW_QUOTA_LIMIT": "0",
     }
 
 
@@ -64,9 +71,345 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.runs = self.tmp / "runs"
         self.runs.mkdir(parents=True, exist_ok=True)
         self.crew = self.enterContext(load_crew_module(COMPANY_DIR, self.runs))
+        self.quota_start = datetime.fromtimestamp(time.time() - 60)
 
     def tearDown(self):
         self.tmp_obj.cleanup()
+
+    def quota_log(self, primary=90, weekly=0, reset=None):
+        now = time.time()
+        start = self.quota_start  # repeated writes in one test must target the same session
+        home = self.tmp / "codex"
+        day = home / "sessions" / start.strftime("%Y/%m/%d")
+        day.mkdir(parents=True, exist_ok=True)
+        path = day / f"rollout-{start:%Y-%m-%dT%H-%M-%S}-12345678-1234-4321-8123-123456789abc.jsonl"
+        limits = {"primary": {"used_percent": primary, "resets_at": reset if reset is not None else now + 3600},
+                  "secondary": {"used_percent": weekly, "resets_at": now + 3600}}
+        path.write_text(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
+                                    "payload": {"type": "token_count", "rate_limits": limits}}) + "\n")
+        return home, path
+
+    def test_codex_quota_snapshots(self):
+        home, path = self.quota_log()
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+            self.assertEqual(self.crew.codex_usage(), (90, 0))
+            (home / "auth.json").touch()
+            self.assertEqual(self.crew.codex_usage(), (0, 0))
+            (home / "auth.json").unlink()
+            self.quota_log(reset=time.time() - 1, weekly=97)
+            self.assertEqual(self.crew.codex_usage(), (0, 97))
+            with path.open("a") as log:
+                log.write(json.dumps({"timestamp": datetime.fromtimestamp(time.time() + 1, timezone.utc).isoformat(),
+                                      "payload": {"type": "token_count", "rate_limits": None}}) + "\n")
+            self.assertEqual(self.crew.codex_usage(), (0, 97))  # dòng không có số quota thì giữ số trước đó
+            path.write_text("{broken\n")
+            self.assertEqual(self.crew.codex_usage(), (0, 0))
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / "missing")}):
+            self.assertEqual(self.crew.codex_usage(), (0, 0))
+
+    def test_codex_quota_scan_bounds(self):
+        home, path = self.quota_log()
+        os.environ["CODEX_HOME"] = str(home)
+        line = path.read_bytes()
+        padding = b"x" * (256 * 1024) + b"\n"
+        path.write_bytes(line + padding)
+        self.assertEqual(self.crew.codex_usage(), (0, 0))
+        path.write_bytes(padding + line + b'{"payload":"token_count"')
+        self.assertEqual(self.crew.codex_usage(), (90, 0))
+        os.utime(path, (1000, 1000))
+        for i in range(20):
+            peer = path.with_name(path.name.replace("9abc.", f"{i:04x}."))
+            peer.touch()
+            os.utime(peer, (2000 + i, 2000 + i))
+        self.assertEqual(self.crew.codex_usage(), (0, 0))
+        os.utime(path, (3000, 3000))
+        self.assertEqual(self.crew.codex_usage(), (90, 0))
+        for day in ("01", "02"):
+            (home / "sessions" / "9999" / "01" / day).mkdir(parents=True)
+        self.assertEqual(self.crew.codex_usage(), (0, 0))
+
+    def test_running_quota_counts_live_workers_by_group(self):
+        ledger = self.crew.run_ledger.RunLedger(self.runs / "ledger.sqlite")
+        start = ledger.record_attempt_start
+        pid = os.getpid()
+        start("q", "gemini", "agy", "gemini-neon", pid=pid)
+        start("q", "claude", "agy", "gpt-shared", pid=pid)
+        start("q", "missing", "codex", "astra")
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            child.wait(timeout=10)
+        start("q", "dead", "codex", "astra", pid=child.pid)
+        ledger.record_attempt_finish(start("q", "done", "codex", "astra", pid=pid), "ok")
+        old = start("q", "old", "codex", "gpt-6.2-sol", pid=pid)
+        with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+            conn.execute("UPDATE attempts SET started_at=started_at-21601 WHERE attempt_id=?", (old,))
+        start("q", "live", "codex", "gpt-6.3-astra", pid=pid)
+        self.assertEqual(self.crew._running_quota(), {"codex": [20], "gemini": [10], "claude": [30]})
+        corrupt = self.tmp / "corrupt"
+        corrupt.write_bytes(b"not sqlite")
+        with mock.patch.dict(os.environ, CREW_LEDGER_DB=str(corrupt)):
+            self.assertEqual(self.crew._running_quota()["codex"], [])
+
+    @staticmethod
+    def worker_manifest():
+        return {"task_id": "T1", "status": "completed", "summary": "ok", "files_changed": [],
+                "tests": [], "evidence": [], "risks": [], "requires_decision": False, "next_action": ""}
+
+    def test_quota_reserve_and_provider_fallback(self):
+        for primary, weekly, gemini, level, failure, expected in (
+            (65, 0, 100, "light", "", ["gemini-4-hydrogen-medium"]),
+            (65, 0, 0, "normal", "", ["gpt-6.1-terra"]),
+            (92, 0, 100, "normal", "failed", ["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium"]),
+            (0, 99, 100, "normal", "", ["gemini-4-hydrogen-high"]),
+            (0, 0, 100, "check", "quota exceeded", ["gpt-6.2-sol", "gemini-4-neon-high"]),
+            (0, 0, 100, "check", "request declined for security content", ["gpt-6.2-sol", "gpt-6.3-astra"]),
+        ):
+            with self.subTest(primary=primary, weekly=weekly, gemini=gemini, level=level, failure=failure):
+                home, _ = self.quota_log(primary, weekly)
+                calls = []
+
+                def engine(entry, *args, **kwargs):
+                    calls.append(entry["model"])
+                    if failure and len(calls) == 1:
+                        return None, failure
+                    return self.worker_manifest(), ""
+
+                with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+                     mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine), \
+                     mock.patch.object(self.crew, "agy_usage", return_value={
+                         "gemini": (gemini, None), "claude": (0 if gemini == 0 else 100, None),
+                     }):
+                    self.assertEqual(self.crew.run_task("coder", "quota test", self.crew.workers(),
+                                                       self.crew.chains(), level=level)[0], 0)
+                self.assertEqual(calls, expected)
+                self.crew.clear_cooldown("codex/gpt-6.2-sol")
+        with closing(sqlite3.connect(self.runs / "ledger.sqlite")) as db:
+            self.assertGreater(db.execute("SELECT COUNT(*) FROM attempts WHERE outcome='cooldown_skip' "
+                                          "AND error_excerpt LIKE 'quota % còn khoảng %'").fetchone()[0], 0)
+
+    def test_agy_quota_failure_skips_its_group_and_account_block_skips_both(self):
+        chain = [{"engine": "agy", "model": model} for model in ("gemini-neon", "gemini-hydrogen", "gpt-shared")]
+        workers = {"coder": {"prompt": "test", "chain": "code"}}
+        cache = self.runs / "agy-usage.json"
+        for error, expected in (("quota exceeded", ["gemini-neon", "gpt-shared"]),
+                                ("account suspended", ["gemini-neon"])):
+            with self.subTest(error=error):
+                cache.write_text("{}")
+                engine = mock.Mock(side_effect=[(None, error), (self.worker_manifest(), "")])
+                with mock.patch.dict(self.crew.ENGINES, agy=engine):
+                    code, _ = self.crew.run_task("coder", "quota test", workers, {"code": chain})
+                self.assertEqual(code, int(len(expected) == 1))
+                self.assertEqual([call.args[0]["model"] for call in engine.call_args_list], expected)
+                self.assertFalse(cache.exists())
+                self.crew.clear_cooldown("agy/gemini-neon")
+
+    def test_quota_parallel_reservations(self):
+        home, _ = self.quota_log(55)
+        barrier = threading.Barrier(9, timeout=20)
+        calls = []
+
+        def engine(entry, *args, **kwargs):
+            calls.append(entry["engine"])
+            barrier.wait()
+            return self.worker_manifest(), ""
+
+        workers = {"coder": {"prompt": "test", "chain": "code", "readonly": True}}
+        chains = self.crew.chains()
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+             mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine), \
+             mock.patch.object(self.crew, "agy_usage", return_value={}), \
+             ThreadPoolExecutor(max_workers=9) as pool:
+            results = list(pool.map(lambda slot: self.crew.run_task("coder", f"quota {slot}", workers, chains, 9, slot), range(9)))
+        self.assertTrue(all(result[0] == 0 for result in results))
+        self.assertEqual((calls.count("codex"), calls.count("agy")), (2, 7))
+        with closing(sqlite3.connect(self.runs / "ledger.sqlite")) as db:
+            outcomes = db.execute("SELECT outcome, COUNT(*) FROM attempts GROUP BY outcome")
+            self.assertEqual(dict(outcomes), {"ok": 9, "cooldown_skip": 7})
+            self.assertEqual(db.execute("SELECT SUM(fail_count) FROM tasks").fetchone(), (0,))
+
+    def test_quota_waits_without_lock_and_stops_when_capacity_cannot_be_reserved(self):
+        reset = int(time.time()) + 3600
+        home, _ = self.quota_log(62, reset=reset)
+        ledger = self.crew.run_ledger.RunLedger(self.runs / "ledger.sqlite")
+        live = ledger.record_attempt_start("q", "live", "codex", "astra", pid=os.getpid())
+
+        def finish_worker(seconds):
+            self.assertEqual(seconds, 15)
+            self.assertTrue(self.crew.QUOTA_LOCK.acquire(blocking=False))
+            self.crew.QUOTA_LOCK.release()
+            ledger.record_attempt_finish(live, "ok")
+
+        engine = mock.Mock(return_value=(self.worker_manifest(), ""))
+        workers, chains = self.crew.workers(), self.crew.chains()
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+             mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine), \
+             mock.patch.object(self.crew.time, "sleep", side_effect=finish_worker) as sleep, redirect_stderr(StringIO()) as stderr:
+            self.assertEqual(self.crew.run_task("coder", "Task WAIT1", workers, chains,
+                                               level="critical", engine_filter="codex")[0], 0)
+            sleep.assert_called_once_with(15)
+            self.assertEqual(stderr.getvalue().count("chờ quota"), 1)
+            engine.assert_called_once()
+            self.quota_log(100, reset=reset)
+            engine.reset_mock()
+            sleep.reset_mock(side_effect=True)
+            code, result = self.crew.run_task("coder", "Task STOP1", workers, chains,
+                                              level="critical", engine_filter="codex")
+            self.assertEqual(code, 1)
+            self.assertIn(f"codex còn 0%, có lại {self.crew._local_time(self.crew._reset_iso(reset))}", result)
+            sleep.assert_not_called()
+            live = ledger.record_attempt_start("q", "live", "codex", "astra", pid=os.getpid())
+            self.assertEqual(self.crew.run_task("coder", "Task STOP2", workers, chains,
+                                               level="critical", engine_filter="codex")[0], 1)
+            self.assertEqual(sleep.call_count, 120)
+            engine.assert_not_called()
+        with closing(sqlite3.connect(self.runs / "ledger.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM attempts WHERE task_id='STOP2' "
+                                        "AND outcome='cooldown_skip'").fetchone(), (1,))
+
+    def test_agy_usage_parses_caches_and_fails_open(self):
+        reset = "2026-12-28T05:25:08Z"
+        stdout = (f"Gemini Models\tWeekly Limit Remaining\t72%\t{reset}\n"
+                  "Gemini Models\t5 Hour Limit Remaining\t90%\t2026-12-27T04:00:00Z\n"
+                  f"Claude & GPT Models\tWeekly Limit Remaining\t13%\t{reset}\n"
+                  "Gemini Models\t5 Hour Limit Remaining\tbogus%\t-\n")
+        command = ["agy", "usage"]
+        with mock.patch.object(self.crew.subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, stdout)) as run:
+            self.assertEqual(self.crew.agy_usage(), {"gemini": (72, reset), "claude": (13, reset)})
+            self.assertEqual(self.crew.agy_usage()["gemini"][0], 72)
+            run.assert_called_once_with(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=10, env=self.crew.clean_env(), check=True)
+        cache = self.runs / "agy-usage.json"
+        os.utime(cache, (time.time() - 61, time.time() - 61))
+        home, _ = self.quota_log(100)
+        engine = mock.Mock(return_value=(self.worker_manifest(), ""))
+        workers, chains = self.crew.workers(), self.crew.chains()
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+             mock.patch.dict(self.crew.ENGINES, agy=engine), \
+             mock.patch.object(self.crew, "git_state", return_value=None), \
+             mock.patch.object(self.crew.subprocess, "run", side_effect=subprocess.TimeoutExpired(command, 10)) as run:
+            self.assertEqual(self.crew.run_task("coder", "quota test", workers, chains, level="critical")[0], 0)
+            run.assert_called_once()
+            self.assertEqual(engine.call_args.args[0]["model"], "gemini-4-neon-xhigh")
+        with mock.patch.object(self.crew, "agy_usage") as usage, mock.patch.dict(self.crew.ENGINES, codex=engine):
+            self.assertEqual(self.crew.run_task("coder", "quota disabled", workers, chains, level="critical")[0], 0)
+            usage.assert_not_called()
+
+    def test_changed_codex_login_and_recovered_agy_ignore_cooldown(self):
+        home, _ = self.quota_log()
+        workers, chains = self.crew.workers(), self.crew.chains()
+        engine = mock.Mock(return_value=(self.worker_manifest(), ""))
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+             mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine), \
+             mock.patch.object(self.crew, "agy_usage", return_value={"gemini": (90, None)}):
+            self.crew.record_cooldown("codex/gpt-6.3-astra", 600, outcome="account_blocked", now=time.time() - 1)
+            self.assertEqual(self.crew.run_task("coder", "before login", workers, chains, level="critical")[0], 0)
+            self.assertEqual(engine.call_args.args[0]["model"], "gemini-4-neon-xhigh")
+            (home / "auth.json").touch()
+            self.assertEqual(self.crew.run_task("coder", "after login", workers, chains, level="critical")[0], 0)
+            self.assertEqual(engine.call_args.args[0]["model"], "gpt-6.3-astra")
+            self.crew.record_cooldown("agy/gemini-4-neon-xhigh", 600, outcome="quota_exceeded")
+            self.crew.record_cooldown("codex/gpt-6.3-astra", 600, outcome="account_blocked")
+            self.assertEqual(self.crew.run_task("coder", "agy recovered", workers, chains, level="critical")[0], 0)
+            self.assertEqual(engine.call_args.args[0]["model"], "gemini-4-neon-xhigh")
+
+    def test_cooldowns_are_rechecked_mid_chain_and_use_the_attempt_start(self):
+        home, _ = self.quota_log(20, 10)
+        workers, chains = self.crew.workers(), self.crew.chains()
+        ok = mock.Mock(return_value=(self.worker_manifest(), ""))
+        failed = mock.Mock(return_value=(None, "429 quota exceeded"))
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+             mock.patch.dict(self.crew.ENGINES, codex=failed, agy=ok), \
+             mock.patch.object(self.crew, "agy_usage", side_effect=[{"gemini": (0, None)}, {"gemini": (90, None)}]):
+            self.crew.record_cooldown("agy/gemini-4-neon-xhigh", 600, outcome="quota_exceeded")
+            self.assertEqual(self.crew.run_task("coder", "recovers", workers, chains, level="critical")[0], 0)
+            self.assertEqual(ok.call_args.args[0]["model"], "gemini-4-neon-xhigh")
+        self.crew.COOLDOWNS.unlink()
+
+        def old_login_fails(*args, **kwargs):
+            time.sleep(0.02)
+            (home / "auth.json").touch()
+            return None, "account suspended"
+
+        codex = mock.Mock()
+        codex.side_effect = lambda *a, **k: old_login_fails() if codex.call_count == 1 else (self.worker_manifest(), "")
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="0"), \
+             mock.patch.dict(self.crew.ENGINES, codex=codex, agy=ok):
+            for _ in range(2):
+                self.assertEqual(self.crew.run_task("coder", "login changes", workers, chains, level="critical")[0], 0)
+        self.assertEqual(codex.call_count, 2)
+
+    def test_quota_wait_limit_adds_up_and_excludes_engine_time(self):
+        full, free = {"codex": (0, None), "gemini": (0, None), "claude": (0, None)}, (100, None)
+        for last, expected in (({**full, "gemini": free}, 0), (full, 1)):
+            snapshots = [full] * 60 + [{**full, "codex": free}] + [full] * 60 + [last]
+            with self.subTest(expected=expected), mock.patch.dict(os.environ, CREW_QUOTA_LIMIT="95"), \
+                 mock.patch.dict(self.crew.ENGINES, codex=mock.Mock(return_value=(None, "ordinary error")),
+                                 agy=mock.Mock(return_value=(self.worker_manifest(), ""))), \
+                 mock.patch.object(self.crew, "_quota_snapshot", side_effect=snapshots), \
+                 mock.patch.object(self.crew, "_running_quota",
+                                   return_value={"codex": [20], "gemini": [], "claude": []}), \
+                 mock.patch.object(self.crew, "git_state", return_value=None), \
+                 mock.patch.object(self.crew.time, "sleep") as sleep, redirect_stderr(StringIO()) as stderr:
+                code, result = self.crew.run_task("coder", "waits twice", self.crew.workers(), self.crew.chains(),
+                                                  level="critical")
+                self.assertEqual((code, sleep.call_count), (expected, 120), result)
+                self.assertEqual(stderr.getvalue().count("chờ quota"), 1)
+
+    def test_stalled_lock_owner_and_bad_reset_time_do_not_stop_crew(self):
+        self.crew.RUNS.mkdir(parents=True, exist_ok=True)
+        with open(self.crew.RUNS / ".quota.lock", "w") as held, mock.patch.object(self.crew.time, "sleep") as sleep:
+            self.crew.fcntl.flock(held, self.crew.fcntl.LOCK_EX)
+            with self.crew._quota_lock():
+                pass
+            self.assertEqual(sleep.call_count, 120)
+        for bad in ("malformed", "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59"):
+            self.assertEqual(self.crew._local_time(bad), bad)
+
+    def test_quota_report_reads_only_allowed_cockpit_columns(self):
+        home = self.tmp / "home"
+        cockpit = home / ".cockpit_tools"
+        cockpit.mkdir(parents=True)
+        now = int(time.time())
+        with closing(sqlite3.connect(cockpit / "codex_accounts.sqlite")) as db, db:
+            db.execute("CREATE TABLE summaries(account_id, email, plan_type, secret)")
+            db.executemany("INSERT INTO summaries VALUES (?, ?, ?, 'private')",
+                           [(1, "alice@example.test", "pro"), (2, "bob@example.test", "plus")])
+        with closing(sqlite3.connect(cockpit / "codex-quota-history-v1.sqlite")) as db, db:
+            db.execute("CREATE TABLE quota_samples(account_id, observed_at, short_remaining, weekly_remaining, secret)")
+            db.executemany("INSERT INTO quota_samples VALUES (?, ?, ?, ?, 'private')",
+                           [(1, (now - 100) * 1000, 80, 96), (1, now - 10, 42, 56), (2, now * 1000, None, 72)])
+        codex_home, _ = self.quota_log(20, 10)
+        connect = sqlite3.connect
+        reads = []
+
+        def authorize(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ:
+                reads.append((table, column))
+                if column == "secret":
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def read_only(database, **kwargs):
+            self.assertTrue(database.endswith("?mode=ro"))
+            db = connect(database, **kwargs)
+            db.set_authorizer(authorize)
+            return db
+
+        with mock.patch.dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home)), \
+             mock.patch.object(self.crew, "agy_usage", return_value={"gemini": (72, None), "claude": (13, None)}), \
+             mock.patch.object(self.crew.sqlite3, "connect", side_effect=read_only), redirect_stdout(StringIO()) as output:
+            self.assertEqual(self.crew.run_subcommand("quota", ["--json"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["codex"]["5h"]["remaining"], 80)
+        self.assertEqual(result["agy"]["claude"]["remaining"], 13)
+        self.assertEqual([acc["email"] for acc in result["cockpit"]], ["bo***@example.test", "al***@example.test"])
+        self.assertEqual([acc["short_remaining"] for acc in result["cockpit"]], [None, 42])
+        self.assertGreaterEqual(result["cockpit"][1]["changed_seconds_ago"], 10)
+        self.assertEqual(set(reads), {("summaries", col) for col in ("account_id", "email", "plan_type")} |
+                         {("quota_samples", col) for col in ("account_id", "observed_at", "short_remaining", "weekly_remaining")})
+        with mock.patch.dict(os.environ, HOME=str(self.tmp), CODEX_HOME=str(codex_home)), \
+             mock.patch.object(self.crew, "agy_usage", return_value={}), redirect_stdout(StringIO()) as output:
+            self.assertEqual(self.crew.run_subcommand("quota", []), 0)
+            self.assertIn("Cockpit Tools — không có dữ liệu quota", output.getvalue())
 
     def test_agy_empty_response_reports_transcript_error(self):
         logs = self.tmp / "brain" / "conv1" / ".system_generated" / "logs"
@@ -239,14 +582,12 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             self.assertTrue(spec["prompt"].strip(), f"{role} empty prompt")
             self.assertNotIn("plan.json", spec["description"], "Outdated plan.json reference found")
 
-        # Every multi-entry chain should alternate providers between #1 and #2 to avoid shared-quota stalls.
-        for cname, entries in chains.items():
-            if len(entries) >= 2:
-                self.assertNotEqual(
-                    entries[0]["engine"],
-                    entries[1]["engine"],
-                    f"Chain {cname!r} should alternate engines between #1 and #2",
-                )
+        groups = {name: [self.crew._quota_group(e["engine"], e["model"]) for e in entries]
+                  for name, entries in chains.items()}
+        self.assertEqual(groups["check"], ["codex", "codex", "gemini", "claude"])
+        self.assertEqual(groups["fast"], ["codex", "gemini"])
+        for name in ("think", "review", "ui", "code", "hard"):
+            self.assertEqual(groups[name], ["codex", "gemini", "claude"])
 
         # Read-only roles must carry readonly=True; SEO & QC must reference tools.py run_marketing_gate.
         self.assertTrue(workers["security_reviewer"].get("readonly"))
@@ -297,7 +638,8 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertEqual([r for r, s in workers.items() if "web_search" in s], ["researcher"])
         manifest = {"task_id": "T1", "status": "completed", "summary": "ok", "files_changed": [],
                     "tests": [], "evidence": [], "risks": [], "requires_decision": False, "next_action": ""}
-        chain = {"code": [{"engine": "codex", "model": "test"}]}
+        model = {"engine": "codex", "model": "test"}
+        chain = {"code": [model], "review": [model]}
         expected_kinds = dict.fromkeys(("architect", "coder", "frontend", "qa", "security_reviewer",
                                        "devops", "debugger", "docs_writer"), "engineering")
         expected_kinds.update(dict.fromkeys(("strategist", "content", "seo_writer", "social_growth", "design", "qc"), "marketing"))
@@ -359,6 +701,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
     def test_fallback_search_and_explicit_planner_run(self):
         workers = self.crew.workers()
         chain = {"fallback": [{"engine": "agy", "model": "first"}, {"engine": "codex", "model": "second"}]}
+        chain["review"] = chain["fallback"]
         commands = []
         def invoke(cmd, **kwargs):
             commands.append(cmd)
@@ -885,7 +1228,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             (repo / name).symlink_to(REPO_DIR / name, target_is_directory=(REPO_DIR / name).is_dir())
         for name in ("chains.json", "contract.md", "dispatcher.md", "gemini-dispatcher.md",
                      "moretech-dispatcher.md", "moretech-gemini-dispatcher.md",
-                     "tools.py", "mcp_server.py", "schemas", "lib"):
+                     "tools.py", "mcp_server.py", "cockpit_mcp.py", "schemas", "lib"):
             (repo / "company" / name).symlink_to(COMPANY_DIR / name,
                                                target_is_directory=(COMPANY_DIR / name).is_dir())
         return repo
@@ -1214,6 +1557,31 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertEqual(self.agent_snapshot(agents), snapshot)
 
+    def test_codex_legacy_profile_migration_backups_generated_and_keeps_custom(self):
+        home, _ = self.gemini_install_environment()
+        old = home / ".codex/crew.config.toml"
+        old.parent.mkdir()
+        body = (REPO_DIR / "install.sh").read_text().split("<<'PY'\n")[2].split("\nPY\n")[0]
+        generated = b"# Generated by agent-company install.sh\nOld profile\n"
+        for content in (generated, b"Custom profile\x00\xff\n"):
+            old.write_bytes(content)
+            for mode in ("dry-run", "apply"):
+                result = subprocess.run([sys.executable, "-I", "-", str(REPO_DIR), str(home), mode,
+                                         "0", "1", "0"], input=body, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if mode == "dry-run":
+                    self.assertEqual(old.read_bytes(), content)
+                    self.assertEqual(str(old) in result.stdout, content == generated)
+                    self.assertEqual(len(list(old.parent.glob("crew.config.toml.bak-*"))), int(content != generated))
+            if content == generated:
+                self.assertFalse(old.exists())
+                backups = list(old.parent.glob("crew.config.toml.bak-*"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0].read_bytes(), content)
+                self.assertTrue((old.parent / "Jarvis.config.toml").is_file())
+            else:
+                self.assertEqual(old.read_bytes(), content)
+
     def test_gemini_legacy_dispatcher_migration_backups_generated_and_keeps_custom(self):
         home, env = self.gemini_install_environment()
         self.assertIsNotNone(shutil.which("agy"), "Real agy is required to verify installer detection")
@@ -1281,6 +1649,63 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                                  env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertEqual(list(agents.iterdir()), [])
+
+    def test_cockpit_mcp_reaches_only_jarvis_and_switching_asks(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        cockpit = self.tmp / "Cockpit Tools.app" / "cockpit cli"
+        cockpit.parent.mkdir()
+        cockpit.touch()
+        body = (REPO_DIR / "install.sh").read_text().split("<<'PY'\n")[2].split("\nPY\n")[0]
+        for path, present in ((str(cockpit), True), (str(self.tmp / "missing"), False)):
+            result = subprocess.run([sys.executable, "-I", "-", str(REPO_DIR), str(home), "apply", "0", "1", "1", path],
+                                    input=body, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            codex = tomllib.loads((home / ".codex/Jarvis.config.toml").read_text())
+            servers = codex.get("mcp_servers", {})
+            self.assertEqual(list(servers), ["cockpit-tools"] if present else [])
+            agents = {p.parent.name: self.agent_frontmatter(p)[0].get("mcpServers")
+                      for p in (home / ".gemini/config/agents").glob("*/agent.md")}
+            self.assertEqual({name for name, value in agents.items() if value},
+                             {"Jarvis", "Gem-Jarvis"} if present else set())
+            if present:
+                server = servers["cockpit-tools"]
+                company = home / ".claude/company"
+                self.assertEqual((server["command"], server["args"]),
+                                 (str(company / ".venv/bin/python"), ["-I", str(company / "cockpit_mcp.py"), path]))
+                self.assertEqual(server["default_tools_approval_mode"], "writes")
+                self.assertEqual(list(server["tools"]), ["refresh_account_quota"])
+                self.assertIn("switch_account", server["enabled_tools"])
+                self.assertEqual(agents["Jarvis"], [{"name": "cockpit-tools", "command": server["command"],
+                                                     "args": server["args"], "enabledTools": server["enabled_tools"]}])
+
+    def test_cockpit_relay_releases_held_replies(self):
+        cli = self.tmp / "cockpit"
+        cli.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""
+            import json, sys
+            held = None
+            for line in sys.stdin:  # like Cockpit 1.6.9: a reply leaves only when the next line arrives
+                if held:
+                    print(held, flush=True)
+                held = line.strip() and json.dumps({"id": json.loads(line)["id"], "result": sys.argv[1]})
+        """))
+        cli.chmod(0o755)
+        relay = subprocess.Popen([sys.executable, "-I", str(COMPANY_DIR / "cockpit_mcp.py"), str(cli)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        watchdog = threading.Timer(10, relay.kill)
+        watchdog.start()
+        try:
+            for number in (0, 1):
+                relay.stdin.write(json.dumps({"id": number, "method": "tools/list"}) + "\n")
+                relay.stdin.flush()
+                self.assertEqual(json.loads(relay.stdout.readline() or "{}"), {"id": number, "result": "mcp"})
+            relay.stdin.close()
+            self.assertEqual(relay.wait(timeout=5), 0)
+        finally:
+            watchdog.cancel()
+            relay.kill()
+            relay.wait()
+            relay.stdout.close()
 
     def test_gemini_installer_dry_run(self):
         home, env = self.gemini_install_environment()

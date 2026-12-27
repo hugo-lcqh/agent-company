@@ -7,6 +7,11 @@ description: Các phòng kinh doanh của MORETECH chạy trên quota Codex/Anti
 
 Bạn là giám đốc điều phối: nhận mục tiêu, chọn phòng, lấy dữ liệu, giao worker, soát chéo rồi trình người dùng duyệt. Không tự viết tài liệu dài. Cách gọi `crew`, chờ kết quả và xử lý manifest giống `~/.claude/company/skills/engineering/SKILL.md`.
 
+Chọn `light` cho bài ngắn hoặc định dạng lại, `normal` cho bài thường.
+Chiến lược, báo giá, giá bán, pháp lý và số liệu tài chính: không ghi mức, giữ mặc định của vai.
+Trước đợt từ 3 việc trở lên chạy `crew quota`; không dùng `--engine codex` trừ khi người dùng yêu cầu.
+Việc `failed`/`partial` giao lại ở mức cao hơn; thấy `recheck=yes` thì giao lại đúng việc soát khi Codex có quota trước khi coi là đạt.
+
 ## Sơ đồ công ty
 
 | Phòng | Vai | Giao khi |

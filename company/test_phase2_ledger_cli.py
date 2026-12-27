@@ -660,6 +660,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             "CREW_RUNS_DIR": str(self.runs_dir),
             "CREW_LEDGER_DB": str(self.db_path),
             "CREW_TRUSTED_HOOKS_PATH": str(self.runs_dir / "trusted_hooks.json"),
+            "CREW_QUOTA_LIMIT": "0",
         }
         self.enterContext(mock.patch.dict(os.environ, self.run_state_env))
         os.environ.pop("CREW_WORKER", None)
@@ -1827,7 +1828,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         # Round 1:
         #   #1 m-blocked -> TOS/429 mixed message (must classify as account_blocked, NOT quota_exceeded!)
         #   #2 m-quota   -> 429 Resets in 2m (quota_exceeded, 120s cooldown)
-        #   #3 m-healthy -> sleeps 30s with CREW_TIMEOUT=1s -> timeout (0s cooldown!)
+        #   #3 m-healthy shares the blocked Codex group and is skipped for this task.
         self._set_shim_rules(
             [
                 {
@@ -1859,6 +1860,15 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             extra_env={"CREW_TIMEOUT": "1s", "CREW_COOLDOWN": "15m", "CREW_BLOCKED_COOLDOWN": "4h"},
         )
         self.assertEqual(p1.returncode, 1)
+        calls = self.fake_home / "shim_calls.jsonl"
+        self.assertEqual([json.loads(line)["model"] for line in calls.read_text().splitlines()],
+                         ["m-blocked", "m-quota"])
+        timeout_result = self._run_crew(
+            "--engine", "codex", "coder", "Task T-HL-TIMEOUT",
+            cwd=repo, extra_env={"CREW_TIMEOUT": "1s"},
+        )
+        self.assertEqual(timeout_result.returncode, 1)
+        self.assertEqual(json.loads(calls.read_text().splitlines()[-1])["model"], "m-healthy")
 
         # Verify cooldowns.json separates account_blocked (4h) vs quota_exceeded (2m) and omits timeout
         cds = json.loads((self.runs_dir / "cooldowns.json").read_text(encoding="utf-8"))
@@ -1966,6 +1976,47 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self.assertEqual(p4.returncode, 0, p4.stderr)
         calls_round4 = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual([c["model"] for c in calls_round4], ["m-quota"])
+
+    def test_work_levels_route_each_pair_and_keep_ledger_roles_bare(self):
+        repo = _init_git_repo(self.tmp / "levels_repo")
+        (self.company_dir / "chains.local.json").write_text(json.dumps({
+            "roles": {role: [{"engine": "codex", "model": "local-override"}]
+                      for role in ("coder", "security_reviewer")},
+        }))
+        calls = self.fake_home / "shim_calls.jsonl"
+        for engine, expected in (("codex", {"gpt-6.1-terra", "gpt-6.2-sol"}),
+                                 ("agy", {"gemini-4-hydrogen-medium", "gemini-4-neon-high"})):
+            with self.subTest(engine=engine):
+                calls.write_text("")
+                proc = self._run_crew("--engine", engine, "coder:light", "Task L1",
+                                      "coder:hard", "Task L2", cwd=repo)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual({json.loads(line)["model"] for line in calls.read_text().splitlines()}, expected)
+        proc = self._run_crew("security_reviewer:light", "Task L3", "coder:normal", "Task L4",
+                              "coder:check", "Task L5", cwd=repo)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("bỏ qua mức light, dùng critical", proc.stderr)
+        self.assertRegex(proc.stdout, r"security_reviewer codex/gpt-6\.3-astra .*manifest=ok")
+        self.assertRegex(proc.stdout, r"coder codex/gpt-6\.1-terra .*manifest=ok")
+        self.assertRegex(proc.stdout, r"coder codex/gpt-6\.2-sol .*manifest=ok")
+        self._set_shim_rules([{"model": "gemini-4-neon-xhigh", "action": "fail", "stderr": "ordinary error"}])
+        calls.write_text("")
+        failed = self._run_crew("--engine", "agy", "coder:critical", "Task L6", cwd=repo)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual([json.loads(line)["model"] for line in calls.read_text().splitlines()], ["gemini-4-neon-xhigh"])
+        self._set_shim_rules([])
+        fallback = self._run_crew("--engine", "agy", "coder:critical", "Task L7", cwd=repo)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("manifest=ok recheck=yes", fallback.stdout)
+        with sqlite3.connect(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT role FROM tasks WHERE task_id='L3'").fetchone(), ("security_reviewer",))
+        events = [json.loads(line) for line in (self.runs_dir / "events.jsonl").read_text().splitlines()]
+        self.assertEqual({(e["role"], e["level"]) for e in events if e["event"] == "start"},
+                         {("coder", level) for level in ("light", "normal", "hard", "check", "critical")} |
+                         {("security_reviewer", "critical")})
+        invalid = self._run_crew("coder:unknown", "Task L8", cwd=repo)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("light, normal, hard, check, critical", invalid.stderr)
 
     # --- 9. publish_to_postiz record_gate & test_postiz_media.py Regression ---
 

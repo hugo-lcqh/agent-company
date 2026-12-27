@@ -186,6 +186,7 @@ class TestPhase3SecretIsolation(unittest.TestCase):
 
     def _base_isolated_env(self, *, worker: str | None = None) -> dict[str, str]:
         env = dict(os.environ)
+        env["CREW_QUOTA_LIMIT"] = "0"
         env["CREW_RUNS_DIR"] = str(self.runs_dir)
         env["CREW_LEDGER_DB"] = str(self.ledger_db)
         env["CREW_TRUSTED_HOOKS_PATH"] = str(self.runs_dir / "trusted_hooks.json")
@@ -625,6 +626,7 @@ class TestPhase3SecretIsolation(unittest.TestCase):
 
         dirty_vars = {
             "HOME": str(self.tmp),
+            "CREW_QUOTA_LIMIT": "0",
             "PATH": f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "TERM": "xterm-256color",
             "USER": "tester",
@@ -731,6 +733,7 @@ class TestPhase3MemoryHygieneAndPromptFirewall(unittest.TestCase):
 
     def _cli_env(self) -> dict[str, str]:
         env = dict(os.environ)
+        env["CREW_QUOTA_LIMIT"] = "0"
         env.pop("CREW_WORKER", None)
         env["CREW_COMPANY_DIR"] = str(COMPANY_DIR)
         env["CREW_RUNS_DIR"] = str(self.runs_dir)
@@ -1434,7 +1437,7 @@ class TestPhase3PolicyDispatcherAndInstallerCompatibility(unittest.TestCase):
             timeout=20,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        codex_toml_path = fake_home / ".codex" / "crew.config.toml"
+        codex_toml_path = fake_home / ".codex" / "Jarvis.config.toml"
         self.assertTrue(codex_toml_path.is_file())
         parsed_generated = tomllib.loads(codex_toml_path.read_text(encoding="utf-8"))
         self.assertEqual(parsed_generated["developer_instructions"], dispatcher_text)

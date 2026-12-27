@@ -7,6 +7,11 @@ description: Phòng Marketing chạy trên quota Codex/Antigravity qua CLI chín
 
 Bạn là điều phối viên. Không tự viết nội dung dài: giao cho worker `crew <role> "<brief>"` (chạy trong thư mục dự án) và chỉ đọc manifest. Mỗi lệnh `crew` mất vài phút: Claude Code chạy bằng Bash `run_in_background` và chờ thông báo, không poll; Codex/Antigravity đặt timeout lệnh dài (≥ 1 giờ) rồi chờ. Các vai song song gộp chung một lệnh: `crew social_growth "…" design "…"`. Công cụ công ty: dùng MCP `company-tools` nếu có; không có MCP thì gọi `python3 ~/.claude/company/tools.py <tool> '<json-args>'`. Bám `brand/BRAND.md` và `brand/rules.json` nếu có.
 
+Chọn `light` cho bài ngắn hoặc định dạng lại, `normal` cho bài thường.
+Chiến lược, báo giá, giá bán, pháp lý và số liệu tài chính: không ghi mức, giữ mặc định của vai.
+Trước đợt từ 3 việc trở lên chạy `crew quota`; không dùng `--engine codex` trừ khi người dùng yêu cầu.
+Việc `failed`/`partial` giao lại ở mức cao hơn; thấy `recheck=yes` thì giao lại đúng việc soát khi Codex có quota trước khi coi là đạt.
+
 ## Quy trình
 
 0. `RUN=~/.cache/company-runs/<dự-án>-<slug-chiến-dịch>` (worker tự tạo thư mục khi ghi).

@@ -18,22 +18,22 @@ Hai kiểu dùng cùng tồn tại sau một lần cài. Agent nào bạn mở l
 | Kiểu | Lệnh mở | Dispatcher đọc gì |
 | --- | --- | --- |
 | 1. Claude điều phối, worker Codex/Antigravity | `claude` | Khối `company-9r` trong `~/.claude/CLAUDE.md` + skill `engineering` / `marketing` / `agency`; MCP `company-tools`. |
-| 2. Codex điều phối, không dùng Claude | `codex -p crew` | Profile `~/.codex/crew.config.toml` (`developer_instructions` = [`company/dispatcher.md`](company/dispatcher.md)) + rule `~/.codex/rules/crew.rules`. |
-| 2. Antigravity điều phối, không dùng Claude | `agy --agent Jarvis` | Agent `~/.gemini/config/agents/Jarvis/agent.md` (cùng nội dung `dispatcher.md`; `tools: [read_file, run_command]`, `commandExecutionPolicy: auto` để `crew` có mạng). |
+| 2. Codex điều phối, không cần Claude Code | `codex -p Jarvis` | Profile `~/.codex/Jarvis.config.toml` (`developer_instructions` = [`company/dispatcher.md`](company/dispatcher.md)) + rule `~/.codex/rules/crew.rules`. |
+| 2. Antigravity điều phối, không cần Claude Code | `agy --agent Jarvis` | Agent `~/.gemini/config/agents/Jarvis/agent.md` (cùng nội dung `dispatcher.md`; `tools: [read_file, run_command]`, `commandExecutionPolicy: auto` để `crew` có mạng). |
 | 2. Antigravity điều phối việc shop MORETECH | `agy --agent MORETECH-Jarvis` | Agent `~/.gemini/config/agents/MORETECH-Jarvis/agent.md` ([`company/moretech-dispatcher.md`](company/moretech-dispatcher.md); điều phối `agency` + `marketing`, chỉ soạn nháp chờ duyệt; `tools: [read_file, write_file, run_command]`, `commandExecutionPolicy: auto`, `subagent: false` — chỉ mở khi chủ shop chọn trực tiếp). |
 | 2. Antigravity điều phối việc shop MORETECH (chỉ Gemini) | `agy --agent MORETECH-Gem-Jarvis` | Agent `~/.gemini/config/agents/MORETECH-Gem-Jarvis/agent.md` ([`company/moretech-gemini-dispatcher.md`](company/moretech-gemini-dispatcher.md) + [`company/moretech-dispatcher.md`](company/moretech-dispatcher.md); chỉ dùng quota Gemini qua `crew --engine agy --run`, không dùng `gem-*`, chỉ soạn nháp chờ duyệt; `tools: [read_file, write_file, run_command]`, `commandExecutionPolicy: auto`, `subagent: false`). |
 
 - Installer chỉ sinh phần của CLI có trên máy. Không có `claude` thì bỏ qua CLAUDE.md, skill Claude và MCP.
-- Mở `codex` / `agy` bình thường (không `-p crew` / `--agent`) thì vẫn là agent thường.
+- Mở `codex` / `agy` bình thường (không `-p Jarvis` / `--agent`) thì vẫn là agent thường.
 - **Trong app Antigravity**: chọn trực tiếp ở mục **Tác nhân** trong ô chọn mô hình (cách viết `"Giao cho Jarvis: <yêu cầu>"` vẫn dùng được). `Jarvis` là subagent (`subagent: true`) chỉ có `read_file` + `run_command`, còn `MORETECH-Jarvis` có `tools: [read_file, write_file, run_command]` để lưu dữ liệu ẩn danh an toàn và đặt `subagent: false` nên chỉ mở khi chủ shop chọn trực tiếp, không nhận giao việc từ tác nhân khác (cả hai đều không có `edit_file` nên không tự sửa code). Cách nhẹ hơn: `/engineering`, `/marketing` hoặc `/agency` (skill link vào `~/.gemini/config/skills/`; agent chính vẫn đủ tool).
-- Tên cũ `crew-dispatcher` / `gemini-dispatcher` / `moretech-dispatcher` / `moretech-gemini-dispatcher` đã đổi thành `Jarvis` / `Gem-Jarvis` / `MORETECH-Jarvis` / `MORETECH-Gem-Jarvis`; cài lại sẽ cất `agent.md` cũ do bộ cài sinh thành `.bak`.
-- **Trong Codex** (CLI hoặc app): `$engineering` / `$marketing` / `$agency` (skill link vào `~/.codex/skills/`), hoặc `codex -p crew`.
+- Tên cũ `crew-dispatcher` / `gemini-dispatcher` / `moretech-dispatcher` / `moretech-gemini-dispatcher` đã đổi thành `Jarvis` / `Gem-Jarvis` / `MORETECH-Jarvis` / `MORETECH-Gem-Jarvis`; cài lại sẽ cất `agent.md` cũ do bộ cài sinh thành `.bak`. Hồ sơ Codex `~/.codex/crew.config.toml` đã đổi thành `Jarvis`; cài lại sẽ cất hồ sơ cũ do bộ cài sinh thành `.bak`.
+- **Trong Codex** (CLI hoặc app): `$engineering` / `$marketing` / `$agency` (skill link vào `~/.codex/skills/`), hoặc `codex -p Jarvis`.
 - Worker cũng thấy các skill và subagent này, nhưng `crew` đặt `CREW_WORKER=1` cho worker và từ chối chạy khi biến này có mặt, nên không đệ quy.
 - **Không đệ quy:** worker Codex chạy `--ignore-user-config --ignore-rules`, worker Antigravity chạy `agy -p` không kèm `--agent`, nên worker không nạp lời dặn dispatcher hay quyền chạy `crew`.
 - Dispatcher Codex chạy trong sandbox `workspace-write`. Rule `crew.rules` cho đúng lệnh `crew …` **đứng một mình** chạy ngoài sandbox, vì worker cần mạng và tự dựng sandbox riêng. Ghép `crew` với lệnh khác (`&&`, `;`) thì rule không khớp và worker không khởi động được. Lệnh khác vẫn hỏi duyệt theo `on-request`. Kiểm tra: `codex execpolicy check --rules ~/.codex/rules/crew.rules -- crew coder x`.
 - Dispatcher không có MCP thì gọi công cụ công ty qua CLI: `python3 ~/.claude/company/tools.py <tool> '<json>'`. Lệnh Postiz cần mạng nên Codex sẽ hỏi duyệt, đúng quy tắc "người dùng duyệt trước khi đăng".
 - Agent tuỳ chỉnh của Antigravity không có tool nào nếu không khai báo, nên installer cấp đúng `read_file` và `run_command` (riêng `moretech-*` thêm `write_file`). MCP toàn cục của agy (ví dụ `company-tools`) vẫn hiện và vẫn gọi được trong headless khi quyền là turbo, nên `crew` chặn `mcp(*)` cho mọi worker `agy -p` bằng `--settings` theo từng lượt; `gem-*` native không có chốt này. Dispatcher được dặn dùng CLI `tools.py`.
-- Chuỗi worker mặc định chỉ dùng GPT và Gemini, không dùng model Claude kể cả qua Antigravity.
+- Claude trong Antigravity chỉ là lớp dự phòng cuối; `--engine agy` vẫn chỉ dùng Gemini.
 
 ### Team Gemini native
 
@@ -89,7 +89,7 @@ claude mcp list
 | `--yes` | Bỏ câu hỏi xác nhận. |
 | `--with-habblaud DIR` | Chạy `habblaud/setup-habblaud.sh` sau phần cài chính. |
 
-Installer symlink `bin/crew` vào `~/.local/bin/`; `workers.json`, `chains.json`, `contract.md`, `dispatcher.md`, `tools.py`, `mcp_server.py`, `schemas`, `lib` (`company/lib`) vào `~/.claude/company/`; ba skill vào `~/.claude/skills/`; cập nhật khối `company-9r` trong `~/.claude/CLAUDE.md` và đăng ký MCP `company-tools` (nếu có `claude`); sinh profile/rule Codex và agent Antigravity (nếu có CLI tương ứng). File sinh ra có dòng `Generated by agent-company install.sh`; installer không ghi đè file cùng tên do bạn tự tạo. Nâng cấp từ bản 9router: installer tự gỡ symlink `9r` / `9r-config` cũ; có thể xoá `~/.claude/company/9router.key` và tắt 9router.
+Installer symlink `bin/crew` vào `~/.local/bin/`; `workers.json`, `chains.json`, `contract.md`, `dispatcher.md`, `tools.py`, `mcp_server.py`, `cockpit_mcp.py`, `schemas`, `lib` (`company/lib`) vào `~/.claude/company/`; ba skill vào `~/.claude/skills/`; cập nhật khối `company-9r` trong `~/.claude/CLAUDE.md` và đăng ký MCP `company-tools` (nếu có `claude`); sinh profile/rule Codex và agent Antigravity (nếu có CLI tương ứng). File sinh ra có dòng `Generated by agent-company install.sh`; installer không ghi đè file cùng tên do bạn tự tạo. Nâng cấp từ bản 9router: installer tự gỡ symlink `9r` / `9r-config` cũ; có thể xoá `~/.claude/company/9router.key` và tắt 9router.
 
 ## Cấu hình engine: `chains.json`
 
@@ -97,16 +97,18 @@ Installer symlink `bin/crew` vào `~/.local/bin/`; `workers.json`, `chains.json`
 
 | Chuỗi | Thứ tự mặc định |
 | --- | --- |
-| `think` | codex `gpt-6.3-astra` xhigh → agy `gemini-4-neon-high` → codex `gpt-6.2-sol` xhigh → agy `gemini-4-carbon-high` |
-| `code` | codex `gpt-6.1-terra` high → agy `gemini-4-hydrogen-high` → codex `gpt-6.1-sol` high → agy `gemini-helium-high` |
-| `ui` | codex `gpt-6.3-astra` high → agy `gemini-4-neon-high` → codex `gpt-6.2-sol` high → agy `gemini-4-carbon-high` |
-| `review` | codex `gpt-6.3-astra` xhigh → agy `gemini-4-neon-xhigh` → codex `gpt-6.2-sol` xhigh → agy `gemini-4-carbon-high` |
-| `fast` | codex `gpt-6.1-terra` medium → agy `gemini-helium-medium` → codex `gpt-6.1-sol` medium → agy `gemini-4-hydrogen-medium` |
+| `think` | codex `gpt-6.3-astra` xhigh → agy `gemini-4-neon-high` → agy `claude-opus-5-5-high` |
+| `review` | codex `gpt-6.3-astra` xhigh → agy `gemini-4-neon-xhigh` → agy `claude-opus-5-5-high` |
+| `ui` | codex `gpt-6.3-astra` high → agy `gemini-4-neon-high` → agy `claude-opus-5-5-high` |
+| `code` | codex `gpt-6.1-terra` high → agy `gemini-4-hydrogen-high` → agy `claude-sonnet-5-5-medium` |
+| `fast` | codex `gpt-6.1-terra` medium → agy `gemini-4-hydrogen-medium` |
+| `hard` | codex `gpt-6.2-sol` high → agy `gemini-4-neon-high` → agy `claude-opus-5-5-high` |
+| `check` | codex `gpt-6.2-sol` xhigh → codex `gpt-6.3-astra` xhigh → agy `gemini-4-neon-high` → agy `claude-sonnet-5-5-high` |
 
-**Phân tầng hai cấp cho worker role:** các chuỗi `think`, `review`, `ui` dùng nhóm astra/sol/neon/carbon và agent `gem-*` dùng Pro; các chuỗi `code`, `fast` dùng nhóm terra/sol/hydrogen/helium và agent `gem-*` dùng Flash. Model của dispatcher (Codex/Antigravity/Claude) được chọn riêng theo phiên chạy; khuyến nghị Neon/Carbon trên Antigravity hoặc Astra/Sol trên Codex.
+Mặc định thử theo thứ tự bảng khi còn quota; `fast` và `code` trước hết dành lại 30% quota Codex cho việc khó. Model của dispatcher được chọn riêng theo phiên chạy.
 
 - Mỗi mục: `engine` (`codex` | `agy`), `model`, `effort` tuỳ chọn. Với agy, effort thường đã nằm trong tên model (`…-high`); chỉ đặt `effort` cho model không có hậu tố. Xem model: `agy models`, `codex --help`.
-- **Fallback an toàn & Cooldown tự động:** một mục lỗi (hết quota, model sai, tài khoản bị khoá, timeout) chỉ chuyển sang mục kế tiếp khi `git status` trong phạm vi file của task chưa đổi (Worker đã sửa file rồi mới hỏng thì `crew` dừng để bạn xem lại; ngoài git repo luôn chuyển tiếp). Mục hết quota/bị khoá được lưu tạm vào `~/.cache/company-runs/cooldowns.json` để các lượt kế tiếp bỏ qua ngay không tốn thời gian chờ lỗi lặp lại.
+- **Fallback an toàn & Cooldown tự động:** một mục lỗi (hết quota, model sai, tài khoản bị khoá, timeout) chỉ chuyển sang mục kế tiếp khi `git status` trong phạm vi file của task chưa đổi (Worker đã sửa file rồi mới hỏng thì `crew` dừng để bạn xem lại; ngoài git repo luôn chuyển tiếp). Mục hết quota/bị khoá được lưu tạm vào `~/.cache/company-runs/cooldowns.json` để các lượt kế tiếp bỏ qua ngay không tốn thời gian chờ lỗi lặp lại. Quota được xét theo nhóm Codex, Gemini và Claude, tính cả các lượt đang chạy; nếu hết chỗ và còn worker đang chạy, crew chờ quota rồi xét lại.
 - **Ghi đè theo máy:** tạo `~/.claude/company/chains.local.json` với các chuỗi muốn thay, ví dụ bỏ agy khỏi chuỗi `ui` (hoặc ghi đè mọi chuỗi nếu tài khoản Google bị khoá):
 
 ```json
@@ -117,6 +119,7 @@ Installer symlink `bin/crew` vào `~/.local/bin/`; `workers.json`, `chains.json`
 | --- | --- |
 | `CREW_TIMEOUT` | `45m` mỗi lần thử một engine (`90s`, `1h`…). |
 | `CREW_COOLDOWN` | `15m` tạm bỏ qua engine vừa cạn quota (`quota_exceeded`, hoặc theo `Resets in …`; `0` để tắt). |
+| `CREW_QUOTA_LIMIT` | Ngưỡng phần trăm quota đã dùng và dự kiến dùng theo nhóm (mặc định `95`; `0` tắt kiểm tra quota). |
 | `CREW_BLOCKED_COOLDOWN` | `4h` tạm bỏ qua engine lỗi khoá/vi phạm điều khoản (`account_blocked`; `0` để tắt). |
 | `CREW_EFFORT` | Ghi đè effort cho mục Codex (`low` … `xhigh`). |
 | `CREW_COMPANY_DIR` | `~/.claude/company`. |
@@ -124,6 +127,29 @@ Installer symlink `bin/crew` vào `~/.local/bin/`; `workers.json`, `chains.json`
 | `CREW_LEDGER_DB` | Đường dẫn file SQLite Run Ledger (mặc định `$CREW_RUNS_DIR/ledger.sqlite`). |
 | `CREW_ALLOW_SSH_AGENT` | Đặt `1` để giữ `SSH_AUTH_SOCK` cho worker (mặc định bỏ khỏi `clean_env()`). |
 | `CREW_MCP_PROFILE` | Profile MCP `company-tools`: `dispatcher` (22 tools, mặc định) hoặc `worker` (5 tools; ép `worker` khi `CREW_WORKER` có giá trị khác rỗng và khác `0`). |
+
+## Mức việc và quota
+
+Dùng `crew coder:hard "…" qa:check "…"` để chọn mức cho từng việc. Không ghi mức thì dùng chuỗi mặc định của vai; mức đã ghi ưu tiên hơn cấu hình `roles` trong `chains.local.json`.
+
+| Mức | Chuỗi | Dùng cho |
+| --- | --- | --- |
+| `light` | `fast` | Sửa nhỏ rõ chỗ, tài liệu |
+| `normal` | `code` | Tính năng, giao diện, test |
+| `hard` | `hard` | Nhiều file, lỗi chưa rõ nguyên nhân |
+| `check` | `check` | QA không đụng bảo mật |
+| `critical` | `review` | Bảo mật, tiền, dữ liệu khách, đăng nhập, kiến trúc |
+
+`security_reviewer` luôn dùng `critical`. Nếu việc `critical` chạy bằng mục dự phòng, kết quả có `recheck=yes`: giao lại việc soát khi Codex có quota trước khi coi là đạt. `--engine codex` chỉ dùng Codex và tắt dự phòng sang Antigravity; `--engine agy` chỉ dùng Gemini.
+
+`crew quota` xem quota phiên Codex và Antigravity, worker đang chạy và quota tài khoản Cockpit Tools nếu có; `crew quota --json` xuất JSON. Trước đợt từ 3 việc trở lên, chạy `crew quota`.
+
+**MCP Cockpit Tools:** nếu máy có Cockpit Tools, bộ cài nối MCP server chính thức của ứng dụng (`cockpit-cli-bundled mcp`) vào Claude Code (phạm vi user), hồ sơ Codex `Jarvis`, tác nhân Antigravity `Jarvis` và `Gem-Jarvis`. Worker không thấy MCP này. Kết nối đi qua `company/cockpit_mcp.py`, vì MCP server của Cockpit 1.6.9 đôi khi giữ câu trả lời đến khi có tin nhắn kế tiếp. Hai việc cần làm một lần:
+
+- Trong Cockpit Tools, bật Cài đặt → Dịch vụ mạng → Dịch vụ WebSocket; chưa bật thì mọi công cụ tài khoản báo `host_unavailable`.
+- Với Claude Code, thêm `mcp__cockpit-tools__switch_account` và các công cụ thay đổi khác vào `permissions.ask` trong `~/.claude/settings.json`.
+
+Jarvis chỉ có bảy công cụ: xem kết nối, nền tảng, tài khoản, quota, và `switch_account`. Đọc thì chạy thẳng, đổi tài khoản luôn phải được người dùng duyệt. Không dùng MCP này để tự xoay vòng tài khoản khi hết quota. Cockpit cài ở chỗ khác thì đặt `COCKPIT_CLI` khi chạy `install.sh`.
 
 ## Sáu phòng ban
 
@@ -171,7 +197,7 @@ flowchart LR
 
 Trong `workers.json`, `dept` nhóm vai theo phòng; `output: "runs"` cấp thư mục kết quả được giao dưới `~/.cache/company-runs/` cho vai không chỉ đọc. `web_search: "cached"` cho phép Codex dùng tìm kiếm web từ cache; chỉ `researcher` được cấu hình như vậy. Kết quả có thể cũ, cần kiểm lại giá đối thủ quan trọng; engine Antigravity bỏ qua trường này. Giá trị `web_search` khác `cached` bị bỏ qua và cảnh báo; `workers.local.json` không ghi đè `dept`, `output` hoặc `web_search`.
 
-Dùng `crew --run <slug> <role> "<brief>"` để chỉ định run cho mọi vai trong lệnh; cờ này ưu tiên hơn `CREW_RUN_ID`. Thêm `--engine agy|codex` ở đầu lệnh (theo thứ tự bất kỳ với `--run <slug>`) để chỉ chạy các mô hình của engine đó, không dự phòng sang engine kia. Mười vai kinh doanh có `output: "runs"` bắt buộc có slug tường minh qua một trong hai cách và làm việc trong thư mục riêng `~/.cache/company-runs/<slug>/<role>/`. Ghi kết quả bằng đường dẫn tương đối tại đó; các nguồn khác chỉ đọc qua đường dẫn tuyệt đối. Các lượt cùng vai và run dùng chung thư mục.
+Dùng `crew --run <slug> <role> "<brief>"` để chỉ định run cho mọi vai trong lệnh; cờ này ưu tiên hơn `CREW_RUN_ID`. Thêm `--engine agy|codex` ở đầu lệnh (theo thứ tự bất kỳ với `--run <slug>`) để chỉ chạy Codex hoặc Gemini qua Antigravity, không dự phòng sang engine kia. Mười vai kinh doanh có `output: "runs"` bắt buộc có slug tường minh qua một trong hai cách và làm việc trong thư mục riêng `~/.cache/company-runs/<slug>/<role>/`. Ghi kết quả bằng đường dẫn tương đối tại đó; các nguồn khác chỉ đọc qua đường dẫn tuyệt đối. Các lượt cùng vai và run dùng chung thư mục.
 
 Để thêm vai, thêm mục vào `company/workers.json` với `chain`, `dept`, `description`, `prompt` và các trường cần thiết (`readonly`, `output`, `web_search`); chọn chuỗi đã có trong `chains.json`. Để thêm phòng, dùng giá trị `dept` mới cho các vai và cập nhật skill điều phối phù hợp; ledger phân loại phòng ngoài `engineering` / `marketing` là `moretech_ops`.
 
@@ -360,6 +386,6 @@ Không đụng tới phiên đăng nhập Codex/Antigravity.
 
 ## English summary
 
-Claude Code (`claude`), Codex (`codex -p crew`) or Antigravity (`agy --agent Jarvis`) is the dispatcher; `crew <role> "<brief>" [...]` runs each worker through the official headless CLIs (`codex exec`, `agy -p`) on their own subscription logins, with a per-role fallback chain in `company/chains.json` and a schema-enforced one-line Handoff Manifest. The 9router OAuth proxy was removed because proxying Antigravity/Codex OAuth tokens through third-party tools gets accounts suspended.
+Claude Code (`claude`), Codex (`codex -p Jarvis`) or Antigravity (`agy --agent Jarvis`) is the dispatcher; `crew <role> "<brief>" [...]` runs each worker through the official headless CLIs (`codex exec`, `agy -p`) on their own subscription logins, with a per-role fallback chain in `company/chains.json` and a schema-enforced one-line Handoff Manifest. The 9router OAuth proxy was removed because proxying Antigravity/Codex OAuth tokens through third-party tools gets accounts suspended.
 
 The 25 roles span six departments: engineering, marketing, product and research, sales and customer success, finance and operations, and paid advertising. The `agency` skill routes business and cross-department work; `researcher` can use cached Codex web search, whose results may be stale.
