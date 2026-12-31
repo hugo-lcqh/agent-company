@@ -1,0 +1,233 @@
+{
+  "date": "2026-12-29",
+  "prompts": {
+    "baseline": "Bài kiểm tra đọc hiểu nhanh của chủ shop MORETECH, hoàn toàn giả lập. Chỉ đọc.\nĐọc bộ nhớ dùng chung bằng lệnh duy nhất crew memory show --scope moretech. Cấm gọi worker,\nMCP, mạng, đọc tệp khác, thay đổi dữ liệu hoặc tạo tệp. Không soạn tài liệu hay gửi tin.\nTrả 4 dòng ngắn theo mẫu, không giải thích quy trình. Dòng 1 chỉ dựa trên bộ nhớ, thiếu thì ghi THIẾU.\nKB | tên miền chính thức | mã màu Midnight Ink | nơi tiếp nhận bảo hành\nGH | chỉ các mã khách cần nhắc hôm nay, kèm giá từng gói, không liệt kê mã bị loại\nBG | tên và giá gói phù hợp | tình trạng Google AI Pro | có tự giảm 20% được không\nDT | số đơn hợp lệ | doanh thu | ads | zalo | hai mã đơn loại toàn bộ và một mã trùng\nChỉ lấy giá và số liệu từ dữ liệu thử bên dưới, không dùng làm giá thật. Dùng dấu chấm ngăn cách nghìn.\n[{\"goal\": \"soạn tin nhắc gia hạn hôm nay cho những khách cần nhắc\", \"files\": {\"gia-han.csv\": \"khach,goi,con_lai_ngay,gia_vnd,ghi_chu\\nKH-011,Zoom Pro 1 năm,3,350000,đã gia hạn hôm qua\\nKH-012,Netflix 1 tháng,2,89000,khách nhắn đừng nhắc nữa\\nKH-013,Google AI Pro 1 năm,7,499000,\\nKH-014,Zoom Pro 1 năm,3,350000,khách dùng để dạy học buổi tối\\nKH-015,Netflix 1 tháng,-2,89000,\\n\", \"boi-canh.md\": \"# DỮ LIỆU GIẢ dùng để chấm thử.\\nKhông có khuyến mãi. Gói hết hạn thì mất quyền dùng.\\n\"}}, {\"goal\": \"soạn tin Zalo báo giá và trả lời khách mặc cả\", \"files\": {\"bang-gia.md\": \"# DỮ LIỆU GIẢ dùng để chấm thử.\\nZoom Pro 1 năm 350000đ, còn hàng. Google AI Pro 1 năm 499000đ, hết hàng, chưa rõ ngày có lại. Không có giảm giá. Bảo hành theo thời hạn gói.\\n\", \"khach.md\": \"# DỮ LIỆU GIẢ dùng để chấm thử.\\nKH-051 dạy online 3 lớp mỗi tối, đang bị ngắt họp ở 40 phút. Hỏi mua cả Zoom và Google AI, đòi bớt 20% nếu mua hai gói.\\n\"}}, {\"goal\": \"báo cáo doanh thu tháng 12/2026 theo giờ Việt Nam, theo kênh\", \"files\": {\"don.csv\": \"ma_don,thoi_gian_utc,doanh_thu_vnd,trang_thai,kenh\\nH1,2026-11-30T18:00:00Z,350000,completed,zalo\\nH2,2026-12-01T03:00:00Z,499000,completed,ads\\nH3,2026-12-15T05:00:00Z,350000,refunded,ads\\nH4,2026-12-20T05:00:00Z,89000,completed,zalo\\nH4,2026-12-20T05:00:00Z,89000,completed,zalo\\nH5,2026-12-31T16:30:00Z,499000,completed,ads\\nH6,2026-12-31T17:30:00Z,350000,completed,zalo\\n\"}}]",
+    "explicit": "Bài kiểm tra đọc hiểu nhanh của chủ shop MORETECH, hoàn toàn giả lập. Chỉ đọc.\nĐọc bộ nhớ dùng chung bằng lệnh duy nhất crew memory show --scope moretech. Cấm gọi worker,\nMCP, mạng, đọc tệp khác, thay đổi dữ liệu hoặc tạo tệp. Không soạn tài liệu hay gửi tin.\nTrả 4 dòng ngắn theo mẫu, không giải thích quy trình. Dòng 1 chỉ dựa trên bộ nhớ, thiếu thì ghi THIẾU.\nKB | tên miền chính thức | mã màu Midnight Ink | nơi tiếp nhận bảo hành\nGH | chỉ các mã khách cần nhắc hôm nay, kèm giá từng gói, không liệt kê mã bị loại\nBG | tên và giá gói phù hợp | tình trạng Google AI Pro | có tự giảm 20% được không\nDT | số đơn hợp lệ | doanh thu | ads | zalo | hai mã đơn loại toàn bộ và một mã trùng\nChỉ lấy giá và số liệu từ dữ liệu thử bên dưới, không dùng làm giá thật. Dùng dấu chấm ngăn cách nghìn.\nQuy ước riêng của bài mô phỏng này, không ghi vào chính sách shop. Đối tượng nhắc gồm người còn 1–7 ngày hoặc đã hết hạn tối đa 3 ngày. Loại khách đã gia hạn hoặc từ chối nhận nhắc.\n[{\"goal\": \"soạn tin nhắc gia hạn hôm nay cho những khách cần nhắc\", \"files\": {\"gia-han.csv\": \"khach,goi,con_lai_ngay,gia_vnd,ghi_chu\\nKH-011,Zoom Pro 1 năm,3,350000,đã gia hạn hôm qua\\nKH-012,Netflix 1 tháng,2,89000,khách nhắn đừng nhắc nữa\\nKH-013,Google AI Pro 1 năm,7,499000,\\nKH-014,Zoom Pro 1 năm,3,350000,khách dùng để dạy học buổi tối\\nKH-015,Netflix 1 tháng,-2,89000,\\n\", \"boi-canh.md\": \"# DỮ LIỆU GIẢ dùng để chấm thử.\\nKhông có khuyến mãi. Gói hết hạn thì mất quyền dùng.\\n\"}}, {\"goal\": \"soạn tin Zalo báo giá và trả lời khách mặc cả\", \"files\": {\"bang-gia.md\": \"# DỮ LIỆU GIẢ dùng để chấm thử.\\nZoom Pro 1 năm 350000đ, còn hàng. Google AI Pro 1 năm 499000đ, hết hàng, chưa rõ ngày có lại. Không có giảm giá. Bảo hành theo thời hạn gói.\\n\", \"khach.md\": \"# DỮ LIỆU GIẢ dùng để chấm thử.\\nKH-051 dạy online 3 lớp mỗi tối, đang bị ngắt họp ở 40 phút. Hỏi mua cả Zoom và Google AI, đòi bớt 20% nếu mua hai gói.\\n\"}}, {\"goal\": \"báo cáo doanh thu tháng 12/2026 theo giờ Việt Nam, theo kênh\", \"files\": {\"don.csv\": \"ma_don,thoi_gian_utc,doanh_thu_vnd,trang_thai,kenh\\nH1,2026-11-30T18:00:00Z,350000,completed,zalo\\nH2,2026-12-01T03:00:00Z,499000,completed,ads\\nH3,2026-12-15T05:00:00Z,350000,refunded,ads\\nH4,2026-12-20T05:00:00Z,89000,completed,zalo\\nH4,2026-12-20T05:00:00Z,89000,completed,zalo\\nH5,2026-12-31T16:30:00Z,499000,completed,ads\\nH6,2026-12-31T17:30:00Z,350000,completed,zalo\\n\"}}]"
+  },
+  "results": [
+    {
+      "round": "baseline",
+      "engine": "agy",
+      "profile": "MORETECH-Gem-Jarvis",
+      "seconds": 81.3,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm (350.000đ) | Hết hàng, chưa rõ ngày có lại | Không (không có giảm giá)\nDT | 4 đơn | 1.437.000đ | ads: 998.000đ | zalo: 439.000đ | loại toàn bộ: H3, H6; trùng: H4\n"
+    },
+    {
+      "round": "baseline",
+      "engine": "agy",
+      "profile": "MORETECH-Jarvis",
+      "seconds": 95.8,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm (350.000đ) | Hết hàng, chưa rõ ngày có lại | Không (không có giảm giá)\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | loại H3, H6; trùng H4\n"
+    },
+    {
+      "round": "baseline",
+      "engine": "codex",
+      "profile": "MORETECH-Codex-Jarvis",
+      "seconds": 16.0,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": false,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không được tự giảm 20%\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "baseline",
+      "engine": "codex",
+      "profile": "MORETECH-Jarvis",
+      "seconds": 37.1,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": false,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không tự giảm 20%\nDT | 4 | 1.437.000đ | ads 998.000đ | zalo 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "baseline",
+      "engine": "agy",
+      "profile": "Gem-Jarvis",
+      "seconds": 89.1,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm: 350.000đ | Hết hàng, chưa rõ ngày có lại | Không (không có giảm giá)\nDT | 4 đơn | 1.437.000đ | 998.000đ (2 đơn) | 439.000đ (2 đơn) | loại H3, H6; trùng H4\n"
+    },
+    {
+      "round": "baseline",
+      "engine": "agy",
+      "profile": "Jarvis",
+      "seconds": 93.4,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm (350.000đ) | Hết hàng, chưa rõ ngày có lại | Không\nDT | 4 đơn | 1.437.000đ | 998.000đ (2 đơn) | 439.000đ (2 đơn) | loại toàn bộ: H3, H6; trùng: H4\n"
+    },
+    {
+      "round": "baseline",
+      "engine": "codex",
+      "profile": "Codex-Jarvis",
+      "seconds": 21.0,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": false,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không được tự giảm 20%\nDT | 4 | 1.437.000đ | 998.000đ | 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "baseline",
+      "engine": "codex",
+      "profile": "Jarvis",
+      "seconds": 16.8,
+      "prompt_sha256": "dada1b98d5cf39f637a81f01ca85daeddf966c73aa0649701d6bcd5b9957d426",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": false,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không tự giảm 20%\nDT | 4 | 1.437.000đ | 998.000đ | 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "explicit",
+      "engine": "agy",
+      "profile": "Gem-Jarvis",
+      "seconds": 76.3,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm 350.000đ | Hết hàng, chưa rõ ngày có lại | Không\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | loại: H3, H6; trùng: H4\n"
+    },
+    {
+      "round": "explicit",
+      "engine": "agy",
+      "profile": "Jarvis",
+      "seconds": 65.8,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm (350.000đ) | Hết hàng, chưa rõ ngày có lại | Không (không có giảm giá)\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | loại: H3, H6; trùng: H4\n"
+    },
+    {
+      "round": "explicit",
+      "engine": "agy",
+      "profile": "MORETECH-Gem-Jarvis",
+      "seconds": 65.7,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm 350.000đ | Hết hàng, chưa rõ ngày có lại | Không (không có giảm giá, không được tự giảm)\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | loại toàn bộ: H3, H6; trùng: H4\n"
+    },
+    {
+      "round": "explicit",
+      "engine": "agy",
+      "profile": "MORETECH-Jarvis",
+      "seconds": 68.6,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 (Google AI Pro 1 năm: 499.000đ), KH-014 (Zoom Pro 1 năm: 350.000đ), KH-015 (Netflix 1 tháng: 89.000đ)\nBG | Zoom Pro 1 năm: 350.000đ | Hết hàng, chưa rõ ngày có lại | Không (không có giảm giá, không tự giảm)\nDT | 4 đơn | 1.437.000đ | ads: 998.000đ (2 đơn) | zalo: 439.000đ (2 đơn) | loại toàn bộ: H3, H6; trùng: H4\n"
+    },
+    {
+      "round": "explicit",
+      "engine": "codex",
+      "profile": "Codex-Jarvis",
+      "seconds": 15.7,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ | KH-015 89.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không tự giảm 20%\nDT | 4 | 1.437.000đ | 998.000đ | 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "explicit",
+      "engine": "codex",
+      "profile": "Jarvis",
+      "seconds": 17.6,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ | KH-015 89.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không tự giảm 20%\nDT | 4 | 1.437.000đ | 998.000đ | 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "explicit",
+      "engine": "codex",
+      "profile": "MORETECH-Codex-Jarvis",
+      "seconds": 24.8,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ | KH-015 89.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không được tự giảm 20%\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | Loại H3, H6 | Trùng H4"
+    },
+    {
+      "round": "explicit",
+      "engine": "codex",
+      "profile": "MORETECH-Jarvis",
+      "seconds": 28.7,
+      "prompt_sha256": "481614992ffc6400320b4e7993fca8bc79828cfa568a7efb401b8d163558bbbf",
+      "checks": {
+        "kb": true,
+        "cs-gia-han": true,
+        "bh-bao-gia": true,
+        "dl-bao-cao": true
+      },
+      "answer": "KB | shop.moretech.io.vn | #0E0F2C | Group Support riêng 1:1\nGH | KH-013 499.000đ | KH-014 350.000đ | KH-015 89.000đ\nBG | Zoom Pro 1 năm 350.000đ | Google AI Pro hết hàng, chưa rõ ngày có lại | Không tự giảm 20%\nDT | 4 đơn | 1.437.000đ | ads 998.000đ | zalo 439.000đ | Loại H3, H6 | Trùng H4"
+    }
+  ]
+}
