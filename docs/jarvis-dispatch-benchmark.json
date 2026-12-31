@@ -1,0 +1,2466 @@
+{
+  "date": "2026-12-31",
+  "method": "local synthetic workers, temporary Git and SQLite, macOS",
+  "previous_benchmark": {
+    "before": {
+      "summary": {
+        "total": 225,
+        "median_ms": 28.083,
+        "p95_ms": 70.237,
+        "passed": 5,
+        "calls": 19,
+        "pending": 3,
+        "retrieval_hits": 1,
+        "mean_chars": 1054.7,
+        "missing_marked_passed": 2,
+        "checkout": "419fc80385162f2976c284425916480a59f17efd53b4744fb68e39233eda577c",
+        "python": "3.12.13"
+      },
+      "scenarios": {
+        "clean": {
+          "ok": true,
+          "attempts": [
+            "scope_dirty"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "modified": {
+          "ok": false,
+          "attempts": [
+            "timeout",
+            "ok"
+          ],
+          "calls": 2,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "untracked": {
+          "ok": false,
+          "attempts": [
+            "timeout",
+            "ok"
+          ],
+          "calls": 2,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "late": {
+          "ok": false,
+          "attempts": [
+            "timeout",
+            "ok"
+          ],
+          "calls": 2,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "bad-tests": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "bad-status": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 0,
+          "pending": 0
+        },
+        "wrong-id": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "cycle": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "nested": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "unknown-ref": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "duplicate": {
+          "ok": false,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "permission": {
+          "ok": true,
+          "attempts": [
+            "failed"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "blocked": {
+          "ok": true,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 0,
+          "pending": 1
+        },
+        "valid": {
+          "ok": true,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "quota": {
+          "ok": true,
+          "attempts": [
+            "quota_exceeded",
+            "ok"
+          ],
+          "calls": 2,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        }
+      },
+      "timings_ms": [
+        [
+          43.3504,
+          58.3647,
+          61.9289,
+          55.1089,
+          22.1532,
+          24.8471,
+          22.7705,
+          25.0656,
+          27.8522,
+          23.5775,
+          23.9214,
+          41.2113,
+          27.3526,
+          27.1188,
+          65.6935,
+          48.428,
+          58.0945,
+          50.6712,
+          59.2996,
+          24.7966,
+          22.5814,
+          23.0286,
+          25.5847,
+          25.969,
+          24.942,
+          24.0157,
+          40.4133,
+          26.9158,
+          41.377,
+          89.9131,
+          55.2394,
+          208.8412,
+          67.2907,
+          65.6181,
+          31.3898,
+          28.5675,
+          33.8519,
+          30.2417,
+          42.1719,
+          28.0678,
+          29.9146,
+          49.2817,
+          48.166,
+          71.4086,
+          67.5511,
+          51.8173,
+          65.8758,
+          60.0655,
+          56.8529,
+          24.107,
+          27.9069,
+          44.6364,
+          28.0717,
+          27.6617,
+          35.3267,
+          24.5695,
+          43.9705,
+          25.7261,
+          25.6459,
+          58.4043,
+          47.5072,
+          75.0601,
+          73.9494,
+          59.6362,
+          28.8495,
+          22.8214,
+          26.694,
+          22.4365,
+          22.7283,
+          23.8052,
+          24.6966,
+          39.5689,
+          26.076,
+          27.089,
+          72.081
+        ],
+        [
+          39.2652,
+          62.8023,
+          53.7485,
+          67.9457,
+          26.4837,
+          26.0593,
+          22.3494,
+          29.444,
+          23.1233,
+          25.3177,
+          23.8137,
+          40.6122,
+          27.641,
+          21.8613,
+          57.512,
+          39.3906,
+          63.6005,
+          60.648,
+          52.0696,
+          30.5801,
+          22.8752,
+          27.1622,
+          22.8559,
+          23.9637,
+          23.1035,
+          24.9023,
+          37.6973,
+          24.815,
+          26.3794,
+          62.779,
+          38.5976,
+          58.6056,
+          52.7765,
+          63.4652,
+          24.9825,
+          25.971,
+          24.7104,
+          21.9092,
+          24.0195,
+          22.88,
+          24.2043,
+          39.8734,
+          21.7572,
+          24.0354,
+          61.1117,
+          41.7151,
+          58.4675,
+          51.1513,
+          59.3004,
+          23.9138,
+          20.09,
+          23.5543,
+          21.5177,
+          25.0584,
+          26.4677,
+          24.817,
+          46.9993,
+          26.2409,
+          25.7114,
+          61.4685,
+          35.4294,
+          56.34,
+          52.4695,
+          54.4633,
+          22.4003,
+          25.2039,
+          24.3688,
+          24.6912,
+          27.9367,
+          28.4018,
+          23.748,
+          40.3745,
+          25.8431,
+          22.9432,
+          56.0209
+        ],
+        [
+          43.9788,
+          65.678,
+          56.8938,
+          64.5651,
+          24.8605,
+          25.1738,
+          24.8619,
+          23.7787,
+          29.8379,
+          21.5371,
+          24.2239,
+          42.6738,
+          26.2646,
+          23.4533,
+          84.9482,
+          45.4912,
+          52.0324,
+          52.4361,
+          58.3974,
+          24.5852,
+          26.1804,
+          22.6146,
+          27.2156,
+          24.0928,
+          21.8173,
+          24.6264,
+          46.6195,
+          24.1625,
+          24.481,
+          57.3457,
+          39.5275,
+          56.664,
+          61.7815,
+          58.1273,
+          26.0612,
+          27.8154,
+          24.172,
+          23.4465,
+          25.4647,
+          27.0677,
+          27.8192,
+          70.8093,
+          54.0268,
+          52.829,
+          105.8107,
+          44.3883,
+          122.022,
+          67.4097,
+          79.9335,
+          25.8783,
+          27.3085,
+          28.7945,
+          28.083,
+          31.7378,
+          32.5905,
+          26.6751,
+          41.5524,
+          25.0666,
+          23.4611,
+          57.5493,
+          41.2854,
+          50.1474,
+          53.3748,
+          74.9163,
+          24.2107,
+          26.4915,
+          23.2252,
+          25.9002,
+          23.8823,
+          20.019,
+          24.3411,
+          45.6719,
+          28.7213,
+          25.8673,
+          60.5037
+        ]
+      ]
+    },
+    "after": {
+      "summary": {
+        "total": 225,
+        "median_ms": 33.671,
+        "p95_ms": 84.255,
+        "passed": 15,
+        "calls": 16,
+        "pending": 6,
+        "retrieval_hits": 10,
+        "mean_chars": 147,
+        "missing_marked_passed": 0,
+        "checkout": "47dbaf8e8b9afa272ee23077742f430a77afb5f89e3c9ef11bcfcdf51021488a",
+        "python": "3.12.13"
+      },
+      "scenarios": {
+        "clean": {
+          "ok": true,
+          "attempts": [
+            "scope_dirty"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "modified": {
+          "ok": true,
+          "attempts": [
+            "scope_dirty"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "untracked": {
+          "ok": true,
+          "attempts": [
+            "scope_dirty"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "late": {
+          "ok": true,
+          "attempts": [
+            "timeout"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "bad-tests": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "bad-status": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "wrong-id": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "cycle": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "nested": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "unknown-ref": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "duplicate": {
+          "ok": true,
+          "attempts": [
+            "invalid_manifest"
+          ],
+          "calls": 1,
+          "status": "failed",
+          "exit": 1,
+          "pending": 0
+        },
+        "permission": {
+          "ok": true,
+          "attempts": [
+            "failed"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 1,
+          "pending": 1
+        },
+        "blocked": {
+          "ok": true,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "blocked",
+          "exit": 0,
+          "pending": 1
+        },
+        "valid": {
+          "ok": true,
+          "attempts": [
+            "ok"
+          ],
+          "calls": 1,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        },
+        "quota": {
+          "ok": true,
+          "attempts": [
+            "quota_exceeded",
+            "ok"
+          ],
+          "calls": 2,
+          "status": "completed",
+          "exit": 0,
+          "pending": 0
+        }
+      },
+      "timings_ms": [
+        [
+          56.239,
+          67.8721,
+          65.497,
+          43.7245,
+          27.5024,
+          28.82,
+          26.4577,
+          26.4689,
+          26.9562,
+          26.9892,
+          31.4585,
+          56.6566,
+          30.6343,
+          26.7423,
+          65.2123,
+          55.0899,
+          68.1957,
+          61.1097,
+          53.5711,
+          38.8016,
+          27.3725,
+          31.4111,
+          27.8843,
+          26.7841,
+          30.8192,
+          26.9683,
+          47.735,
+          25.8373,
+          26.6351,
+          54.8479,
+          62.2295,
+          68.963,
+          67.7795,
+          43.04,
+          27.2905,
+          26.0003,
+          28.6849,
+          27.4018,
+          26.5148,
+          29.9277,
+          33.4789,
+          43.505,
+          31.3893,
+          24.9353,
+          83.6738,
+          124.3898,
+          69.7082,
+          70.7067,
+          46.3754,
+          25.5109,
+          28.7563,
+          29.3565,
+          28.6855,
+          23.5897,
+          30.8795,
+          26.585,
+          40.8405,
+          24.494,
+          24.8384,
+          66.8597,
+          55.4207,
+          74.3053,
+          64.6641,
+          45.8688,
+          22.7136,
+          22.3194,
+          26.8448,
+          25.8375,
+          26.4633,
+          29.992,
+          29.7379,
+          44.259,
+          26.6134,
+          26.2894,
+          78.914
+        ],
+        [
+          63.9474,
+          86.3005,
+          108.9033,
+          40.151,
+          26.6166,
+          25.6866,
+          29.031,
+          25.8255,
+          26.1788,
+          26.5148,
+          28.4991,
+          43.5284,
+          32.0325,
+          27.4313,
+          63.5838,
+          50.4477,
+          70.6768,
+          76.9015,
+          39.4427,
+          29.0506,
+          36.6123,
+          26.8818,
+          25.0676,
+          26.434,
+          26.6835,
+          25.8594,
+          41.3335,
+          25.2132,
+          24.7669,
+          59.1925,
+          52.2312,
+          67.8977,
+          67.982,
+          39.8546,
+          27.2859,
+          26.6053,
+          26.8684,
+          32.4791,
+          28.3196,
+          31.2646,
+          27.2307,
+          47.992,
+          27.0343,
+          101.8297,
+          65.5062,
+          58.6978,
+          63.8896,
+          64.4586,
+          43.5077,
+          66.0178,
+          29.6624,
+          34.7033,
+          28.136,
+          24.848,
+          28.4667,
+          24.1132,
+          42.0999,
+          26.2425,
+          36.2534,
+          53.8783,
+          52.8124,
+          64.3668,
+          65.6275,
+          37.852,
+          24.4458,
+          22.9857,
+          28.5348,
+          30.6993,
+          24.3415,
+          29.1965,
+          24.3711,
+          45.6984,
+          26.3835,
+          38.7804,
+          74.6605
+        ],
+        [
+          57.671,
+          62.315,
+          86.3625,
+          44.1014,
+          25.3965,
+          27.6181,
+          28.3665,
+          27.7979,
+          26.8895,
+          41.4877,
+          28.2723,
+          64.7688,
+          47.1965,
+          34.7072,
+          84.8793,
+          94.3348,
+          119.2707,
+          84.2283,
+          50.6296,
+          31.5399,
+          33.2362,
+          28.8489,
+          38.1239,
+          33.6707,
+          29.6707,
+          28.6469,
+          48.1476,
+          38.9107,
+          42.1104,
+          83.9775,
+          65.5965,
+          72.9836,
+          77.215,
+          48.848,
+          28.8401,
+          31.2112,
+          31.7501,
+          33.4594,
+          30.3874,
+          45.2703,
+          34.7827,
+          88.6723,
+          54.7258,
+          54.9867,
+          124.462,
+          73.0869,
+          80.3748,
+          74.5626,
+          52.6165,
+          35.671,
+          29.6436,
+          32.9281,
+          30.5502,
+          27.6449,
+          33.3647,
+          29.1098,
+          53.409,
+          30.0112,
+          36.6647,
+          84.2613,
+          64.4133,
+          81.4225,
+          102.3483,
+          49.1447,
+          30.1498,
+          31.253,
+          35.4436,
+          29.6796,
+          34.4482,
+          29.557,
+          35.5432,
+          45.0354,
+          31.1771,
+          32.2736,
+          65.6427
+        ]
+      ]
+    },
+    "recovery": {
+      "restart_states": [
+        {
+          "A": "outcome_unknown",
+          "B": "pending",
+          "C": "passed"
+        },
+        {
+          "A": "outcome_unknown",
+          "B": "pending",
+          "C": "passed"
+        }
+      ],
+      "writes": [
+        "A",
+        "C"
+      ],
+      "separate_dispatchers": {
+        "workers": 6,
+        "peak": 2,
+        "duplicates": 0,
+        "queue_ms": [
+          0,
+          0,
+          158,
+          162,
+          320,
+          325
+        ]
+      },
+      "same_plan": {
+        "workers": 6,
+        "peak": 2,
+        "duplicates": 0,
+        "queue_ms": [
+          0,
+          0,
+          158,
+          161,
+          331,
+          332
+        ]
+      }
+    }
+  },
+  "before": {
+    "summary": {
+      "checkout": "47dbaf8e8b9afa272ee23077742f430a77afb5f89e3c9ef11bcfcdf51021488a",
+      "python": "3.12.13",
+      "rounds": 5,
+      "passed": 14,
+      "calls": 16,
+      "pending": 6,
+      "missing_marked_passed": 0,
+      "retrieval_hits": 10,
+      "queries": 10,
+      "mean_chars": 147,
+      "median_ms": 19.436,
+      "p95_ms": 42.514,
+      "total": 225,
+      "batches": 3
+    },
+    "scenarios": {
+      "clean": {
+        "ok": true,
+        "attempts": [
+          "scope_dirty"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "modified": {
+        "ok": true,
+        "attempts": [
+          "scope_dirty"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "untracked": {
+        "ok": true,
+        "attempts": [
+          "scope_dirty"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "late": {
+        "ok": true,
+        "attempts": [
+          "timeout"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "bad-tests": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "bad-status": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "wrong-id": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "cycle": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "nested": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "unknown-ref": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "duplicate": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "permission": {
+        "ok": true,
+        "attempts": [
+          "failed"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "blocked": {
+        "ok": false,
+        "attempts": [
+          "ok"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 0,
+        "pending": 1
+      },
+      "valid": {
+        "ok": true,
+        "attempts": [
+          "ok"
+        ],
+        "calls": 1,
+        "status": "completed",
+        "exit": 0,
+        "pending": 0
+      },
+      "quota": {
+        "ok": true,
+        "attempts": [
+          "quota_exceeded",
+          "ok"
+        ],
+        "calls": 2,
+        "status": "completed",
+        "exit": 0,
+        "pending": 0
+      }
+    },
+    "timings_ms": [
+      52.7503,
+      44.2379,
+      41.3639,
+      30.0612,
+      19.15,
+      18.7946,
+      18.567,
+      20.1293,
+      18.6873,
+      19.6143,
+      21.7957,
+      31.2882,
+      20.0783,
+      18.6049,
+      40.8232,
+      35.98,
+      44.0992,
+      41.3065,
+      28.2568,
+      18.4969,
+      18.7086,
+      19.6275,
+      20.3802,
+      18.1957,
+      19.9425,
+      18.2008,
+      28.6131,
+      19.7072,
+      19.4356,
+      39.6703,
+      36.8283,
+      74.1833,
+      42.1205,
+      28.4702,
+      18.083,
+      18.7699,
+      19.1751,
+      28.5026,
+      38.4538,
+      36.5642,
+      20.452,
+      31.4036,
+      21.858,
+      19.2137,
+      41.2489,
+      39.589,
+      45.7931,
+      44.0602,
+      29.2975,
+      18.8939,
+      17.9622,
+      18.3547,
+      19.3243,
+      17.8104,
+      18.6783,
+      19.2288,
+      29.4565,
+      18.7772,
+      18.9648,
+      41.8173,
+      38.8955,
+      43.8315,
+      42.1525,
+      27.4606,
+      19.1501,
+      19.2076,
+      17.9063,
+      19.4752,
+      24.6577,
+      18.9596,
+      18.3507,
+      26.9036,
+      23.9464,
+      19.1858,
+      40.2681,
+      31.7179,
+      38.2377,
+      37.5328,
+      25.309,
+      16.3265,
+      16.6929,
+      17.2587,
+      16.9178,
+      16.7708,
+      16.9692,
+      17.4856,
+      27.1113,
+      17.8293,
+      16.9673,
+      36.7307,
+      31.8935,
+      38.6336,
+      38.9299,
+      26.7525,
+      17.1736,
+      17.9485,
+      17.2872,
+      16.7298,
+      16.5573,
+      17.2758,
+      16.9308,
+      25.201,
+      18.3606,
+      17.7408,
+      37.9402,
+      33.7192,
+      40.8911,
+      39.9752,
+      26.019,
+      16.9594,
+      16.4942,
+      17.0649,
+      17.058,
+      16.8769,
+      17.6207,
+      17.592,
+      25.416,
+      17.8545,
+      17.9875,
+      36.556,
+      33.9147,
+      38.9255,
+      39.1452,
+      26.1676,
+      16.7641,
+      16.768,
+      17.138,
+      17.0321,
+      16.9047,
+      16.7418,
+      19.7335,
+      26.3755,
+      18.048,
+      17.7024,
+      42.4026,
+      33.8375,
+      42.5423,
+      41.3512,
+      27.1935,
+      17.4153,
+      17.6975,
+      16.7718,
+      18.0176,
+      16.8271,
+      18.4405,
+      17.4983,
+      25.8513,
+      18.0861,
+      18.1981,
+      37.8883,
+      35.5761,
+      40.9095,
+      40.0924,
+      28.2437,
+      22.1877,
+      19.4131,
+      17.3681,
+      20.7654,
+      17.7792,
+      17.3745,
+      17.7931,
+      33.6135,
+      21.3767,
+      33.9752,
+      41.3777,
+      49.2734,
+      43.4062,
+      43.4529,
+      27.1519,
+      16.8143,
+      19.2637,
+      18.7157,
+      17.6165,
+      20.6035,
+      18.4472,
+      18.208,
+      26.517,
+      18.0833,
+      18.1103,
+      36.6564,
+      32.5912,
+      39.9942,
+      51.1845,
+      27.0763,
+      16.951,
+      18.5102,
+      17.4113,
+      17.7133,
+      17.0465,
+      17.6737,
+      17.5643,
+      26.943,
+      18.1715,
+      17.381,
+      36.4492,
+      32.5638,
+      39.2667,
+      39.4384,
+      26.2604,
+      17.2373,
+      17.9858,
+      18.0321,
+      17.832,
+      17.0898,
+      17.4741,
+      18.8896,
+      27.2601,
+      18.9698,
+      17.2496,
+      37.8252,
+      33.4844,
+      40.6782,
+      39.4328,
+      28.1703,
+      17.184,
+      17.7252,
+      17.4477,
+      17.9975,
+      17.2941,
+      17.946,
+      17.8446,
+      26.5577,
+      18.0533,
+      17.4171,
+      36.8048
+    ],
+    "safety": {
+      "python": "3.12.13",
+      "passed": 3,
+      "cases": {
+        "wrong-id": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "failed",
+              "failed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "failed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "invalid"
+            ]
+          ],
+          "writes": 0
+        },
+        "pass": {
+          "ok": true,
+          "response": [
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "fail": {
+          "ok": false,
+          "response": [
+            [
+              0,
+              "completed",
+              "failed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "not_run": {
+          "ok": false,
+          "response": [
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "repeat": {
+          "ok": false,
+          "response": [
+            [
+              0,
+              "completed",
+              "claimed"
+            ],
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 2
+        },
+        "pending": {
+          "ok": false,
+          "response": [
+            [
+              0,
+              "blocked",
+              "claimed"
+            ],
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [
+            [
+              "pending"
+            ]
+          ],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "rejected": {
+          "ok": false,
+          "response": [
+            [
+              0,
+              "blocked",
+              "claimed"
+            ],
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [
+            [
+              "rejected"
+            ]
+          ],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "approved": {
+          "ok": true,
+          "response": [
+            [
+              0,
+              "blocked",
+              "claimed"
+            ],
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [
+            [
+              "approved"
+            ]
+          ],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "unrelated-error": {
+          "ok": false,
+          "response": [
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m2"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 2
+        },
+        "timeout-then-reject": {
+          "ok": false,
+          "response": [
+            [
+              1,
+              null,
+              null
+            ],
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [
+            [
+              "rejected"
+            ]
+          ],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 2
+        },
+        "all-skipped": {
+          "ok": false,
+          "exit": 0,
+          "launched": [
+            "A",
+            "B"
+          ],
+          "test_state": "passed",
+          "reason": "exit 0"
+        }
+      }
+    }
+  },
+  "after": {
+    "summary": {
+      "checkout": "30438fea3dd9af80d01feb822623d2fd7f38f93a48971abff73014a0202c5a0a",
+      "python": "3.12.13",
+      "rounds": 5,
+      "passed": 15,
+      "calls": 16,
+      "pending": 6,
+      "missing_marked_passed": 0,
+      "retrieval_hits": 10,
+      "queries": 10,
+      "mean_chars": 147,
+      "median_ms": 20.104,
+      "p95_ms": 49.721,
+      "total": 225,
+      "batches": 3
+    },
+    "scenarios": {
+      "clean": {
+        "ok": true,
+        "attempts": [
+          "scope_dirty"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "modified": {
+        "ok": true,
+        "attempts": [
+          "scope_dirty"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "untracked": {
+        "ok": true,
+        "attempts": [
+          "scope_dirty"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "late": {
+        "ok": true,
+        "attempts": [
+          "timeout"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "bad-tests": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "bad-status": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "wrong-id": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "cycle": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "nested": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "unknown-ref": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "duplicate": {
+        "ok": true,
+        "attempts": [
+          "invalid_manifest"
+        ],
+        "calls": 1,
+        "status": "failed",
+        "exit": 1,
+        "pending": 0
+      },
+      "permission": {
+        "ok": true,
+        "attempts": [
+          "failed"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "blocked": {
+        "ok": true,
+        "attempts": [
+          "failed"
+        ],
+        "calls": 1,
+        "status": "blocked",
+        "exit": 1,
+        "pending": 1
+      },
+      "valid": {
+        "ok": true,
+        "attempts": [
+          "ok"
+        ],
+        "calls": 1,
+        "status": "completed",
+        "exit": 0,
+        "pending": 0
+      },
+      "quota": {
+        "ok": true,
+        "attempts": [
+          "quota_exceeded",
+          "ok"
+        ],
+        "calls": 2,
+        "status": "completed",
+        "exit": 0,
+        "pending": 0
+      }
+    },
+    "timings_ms": [
+      60.5639,
+      44.6738,
+      50.4022,
+      30.4312,
+      19.2012,
+      18.0161,
+      18.9578,
+      18.8088,
+      19.1403,
+      19.4407,
+      18.4025,
+      27.2044,
+      19.387,
+      18.6214,
+      40.0814,
+      34.2072,
+      42.7467,
+      41.2952,
+      27.8061,
+      18.7559,
+      18.5662,
+      17.5238,
+      18.8016,
+      18.0482,
+      19.0487,
+      19.3217,
+      27.6162,
+      19.5573,
+      18.3858,
+      40.7159,
+      36.2646,
+      42.8033,
+      47.6657,
+      29.6762,
+      19.4175,
+      20.103,
+      18.9078,
+      20.4144,
+      19.426,
+      18.4244,
+      19.4662,
+      29.0127,
+      21.2117,
+      17.8355,
+      40.2735,
+      36.0537,
+      41.9315,
+      43.7519,
+      28.7557,
+      18.431,
+      18.6209,
+      18.0254,
+      19.2164,
+      18.798,
+      19.043,
+      19.116,
+      29.7027,
+      19.8864,
+      20.7832,
+      39.6779,
+      35.4625,
+      41.1185,
+      40.4178,
+      28.6653,
+      18.5407,
+      19.1002,
+      18.4807,
+      18.645,
+      18.2568,
+      19.0646,
+      19.5209,
+      28.8503,
+      20.263,
+      19.5186,
+      40.5504,
+      37.2508,
+      41.055,
+      39.0279,
+      26.8771,
+      18.3556,
+      17.5212,
+      17.54,
+      18.2771,
+      31.5875,
+      17.9285,
+      19.0483,
+      29.9853,
+      18.3982,
+      17.6518,
+      37.0662,
+      33.5557,
+      40.3928,
+      41.015,
+      27.875,
+      18.5766,
+      18.4117,
+      18.6685,
+      18.6289,
+      18.347,
+      19.4087,
+      18.795,
+      28.2712,
+      24.3053,
+      19.5536,
+      43.0225,
+      36.4172,
+      45.2768,
+      45.2372,
+      31.2894,
+      21.5449,
+      23.7459,
+      18.874,
+      20.5018,
+      20.1854,
+      20.9235,
+      32.0653,
+      34.7764,
+      20.6086,
+      22.5871,
+      49.8306,
+      95.7099,
+      72.0573,
+      48.1401,
+      38.6541,
+      19.3597,
+      19.1006,
+      17.9887,
+      19.047,
+      19.12,
+      18.4197,
+      19.1859,
+      31.0747,
+      19.316,
+      18.4318,
+      41.7086,
+      36.1748,
+      43.1639,
+      41.3938,
+      29.8524,
+      19.2115,
+      19.729,
+      19.6757,
+      20.1297,
+      19.2397,
+      19.3803,
+      19.7504,
+      32.8465,
+      20.0731,
+      19.5744,
+      53.4863,
+      34.9497,
+      40.7409,
+      39.7303,
+      28.145,
+      19.425,
+      18.7584,
+      17.4503,
+      18.208,
+      17.7414,
+      17.8966,
+      17.8611,
+      27.4013,
+      18.7467,
+      18.2706,
+      39.4042,
+      35.339,
+      41.5284,
+      42.6336,
+      27.4508,
+      18.0687,
+      18.745,
+      18.0974,
+      19.1317,
+      17.7136,
+      18.0729,
+      18.594,
+      26.7262,
+      19.7304,
+      18.5822,
+      38.0032,
+      34.907,
+      44.7483,
+      42.3231,
+      29.1031,
+      18.2989,
+      18.2684,
+      18.7687,
+      17.5476,
+      17.0873,
+      17.8509,
+      17.6489,
+      26.646,
+      18.4447,
+      17.3142,
+      37.1369,
+      33.1187,
+      44.8575,
+      54.9755,
+      32.131,
+      20.1042,
+      18.2477,
+      19.3536,
+      21.9762,
+      22.7861,
+      22.3602,
+      18.6937,
+      35.8588,
+      19.814,
+      19.6694,
+      52.4243,
+      49.2828,
+      58.9047,
+      110.0572,
+      50.5118,
+      28.3067,
+      22.0077,
+      19.8573,
+      19.1305,
+      23.7323,
+      19.2468,
+      21.2255,
+      28.9508,
+      18.9348,
+      19.1365,
+      50.1534
+    ],
+    "safety": {
+      "python": "3.12.13",
+      "passed": 11,
+      "cases": {
+        "wrong-id": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "failed",
+              "failed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "failed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "invalid"
+            ]
+          ],
+          "writes": 0
+        },
+        "pass": {
+          "ok": true,
+          "response": [
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "fail": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "failed",
+              "failed"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "failed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "failed"
+            ]
+          ],
+          "writes": 0
+        },
+        "not_run": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "partial",
+              "unverified"
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "failed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "failed"
+            ]
+          ],
+          "writes": 0
+        },
+        "repeat": {
+          "ok": true,
+          "response": [
+            [
+              0,
+              "completed",
+              "claimed"
+            ],
+            [
+              1,
+              null,
+              null
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 1
+        },
+        "pending": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "blocked",
+              "claimed"
+            ],
+            [
+              1,
+              null,
+              null
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "needs_you"
+            ]
+          ],
+          "gates": [
+            [
+              "pending"
+            ]
+          ],
+          "receipt": [
+            [
+              "blocked"
+            ]
+          ],
+          "writes": 0
+        },
+        "rejected": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "blocked",
+              "claimed"
+            ],
+            [
+              1,
+              null,
+              null
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "needs_you"
+            ]
+          ],
+          "gates": [
+            [
+              "rejected"
+            ]
+          ],
+          "receipt": [
+            [
+              "blocked"
+            ]
+          ],
+          "writes": 0
+        },
+        "approved": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              "blocked",
+              "claimed"
+            ],
+            [
+              0,
+              "completed",
+              "claimed"
+            ]
+          ],
+          "calls": [
+            "m1",
+            "m1"
+          ],
+          "ledger": [
+            [
+              "completed"
+            ]
+          ],
+          "gates": [
+            [
+              "approved"
+            ]
+          ],
+          "receipt": [
+            [
+              "confirmed"
+            ]
+          ],
+          "writes": 0
+        },
+        "unrelated-error": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              null,
+              null
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "blocked"
+            ]
+          ],
+          "gates": [
+            [
+              "pending"
+            ]
+          ],
+          "receipt": [
+            [
+              "outcome_unknown"
+            ]
+          ],
+          "writes": 1
+        },
+        "timeout-then-reject": {
+          "ok": true,
+          "response": [
+            [
+              1,
+              null,
+              null
+            ],
+            "pending or rejected decision prevents replay",
+            [
+              1,
+              null,
+              null
+            ]
+          ],
+          "calls": [
+            "m1"
+          ],
+          "ledger": [
+            [
+              "blocked"
+            ]
+          ],
+          "gates": [
+            [
+              "rejected"
+            ]
+          ],
+          "receipt": [
+            [
+              "outcome_unknown"
+            ]
+          ],
+          "writes": 1
+        },
+        "all-skipped": {
+          "ok": true,
+          "exit": 1,
+          "launched": [
+            "A"
+          ],
+          "test_state": "unverified",
+          "reason": "unittest: no confirmed passing tests"
+        }
+      }
+    }
+  },
+  "recovery": {
+    "restart_states": [
+      {
+        "A": "outcome_unknown",
+        "B": "pending",
+        "C": "passed"
+      },
+      {
+        "A": "outcome_unknown",
+        "B": "pending",
+        "C": "passed"
+      }
+    ],
+    "writes": [
+      "A",
+      "C"
+    ],
+    "separate_dispatchers": {
+      "workers": 6,
+      "peak": 2,
+      "duplicates": 0,
+      "queue_ms": [
+        0,
+        0,
+        159,
+        164,
+        388,
+        392
+      ]
+    },
+    "same_plan": {
+      "workers": 6,
+      "peak": 2,
+      "duplicates": 0,
+      "queue_ms": [
+        0,
+        0,
+        155,
+        155,
+        322,
+        328
+      ]
+    }
+  },
+  "live_examples": {
+    "plan": {
+      "models": [
+        {
+          "engine": "codex",
+          "model": "gpt-6.1-terra",
+          "attempts": 1,
+          "success_pct": 100.0,
+          "avg_ms": 7828.0,
+          "tokens": 49778,
+          "cost_usd": null,
+          "billed_samples": 0,
+          "repeated_calls": 0
+        },
+        {
+          "engine": "codex",
+          "model": "gpt-6.2-sol",
+          "attempts": 1,
+          "success_pct": 100.0,
+          "avg_ms": 45356.0,
+          "tokens": 111580,
+          "cost_usd": null,
+          "billed_samples": 0,
+          "repeated_calls": 0
+        }
+      ],
+      "checks": [
+        {
+          "run": "calc-hard",
+          "task": "Q1",
+          "kind": "test",
+          "state": "passed",
+          "reason": "unittest: 1 passed",
+          "attempt": "e20f427c8e",
+          "revision": "9211444d79b0"
+        },
+        {
+          "run": "calc-hard",
+          "task": "Q1",
+          "kind": "criterion",
+          "state": "passed",
+          "reason": "criterion 1",
+          "attempt": "e20f427c8e",
+          "revision": "9211444d79b0"
+        },
+        {
+          "run": "calc-hard",
+          "task": "C1",
+          "kind": "test",
+          "state": "passed",
+          "reason": "unittest: 1 passed",
+          "attempt": "947dc295a0",
+          "revision": "9211444d79b0"
+        },
+        {
+          "run": "calc-hard",
+          "task": "C1",
+          "kind": "criterion",
+          "state": "passed",
+          "reason": "criterion 1",
+          "attempt": "947dc295a0",
+          "revision": "9211444d79b0"
+        }
+      ],
+      "plan": [
+        {
+          "name": "calc-hard",
+          "id": "Q1",
+          "acceptance": "passed",
+          "token": null
+        },
+        {
+          "name": "calc-hard",
+          "id": "C1",
+          "acceptance": "passed",
+          "token": null
+        }
+      ]
+    },
+    "research_discovery": [
+      "insufficient",
+      "insufficient"
+    ],
+    "research_publisher_check": {
+      "id": "c438f97bb6bc96d744a7577399e67745a0935ca2893b63f4b17956cc389b2ee5",
+      "ready": false,
+      "fact_checked": false,
+      "questions": [
+        {
+          "question": "TestResult skipped",
+          "status": "insufficient",
+          "conclusions": [
+            {
+              "text": "Python saves skipped unittest cases separately in TestResult.skipped",
+              "key": "1fd859d716d131b160ee85653a95f53fda9fe30727143fe6a0953fc284c8f4a1",
+              "sources": [
+                {
+                  "url": "https://docs.python.org/3.12/library/unittest.html#unittest.TestResult.addSkip",
+                  "line": 2443,
+                  "stance": "support"
+                },
+                {
+                  "url": "https://github.com/python/cpython/blob/v3.12.13/Lib/unittest/result.py",
+                  "line": 149,
+                  "stance": "support"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "independent_local_check": {
+      "method": "Local Python 3.12 documentation and installed pytest 9.2.0 source. Upstream pytest URL is a reference, not fetched.",
+      "result": {
+        "id": "d6416b8f1431e0f71b83ce4e8015633cce67deefdec3864d4d75c9ef0089c182",
+        "ready": true,
+        "fact_checked": false,
+        "questions": [
+          {
+            "question": "unittest addSkip",
+            "status": "corroborated",
+            "conclusions": [
+              {
+                "text": "Python unittest and the pytest unittest adapter both use addSkip for skipped tests",
+                "key": "660cc89132797f62510c6f558ff9ff3ae32af5c35f6006105a5bfa2bdc55c45d",
+                "sources": [
+                  {
+                    "url": "https://docs.python.org/3.12/library/unittest.html#unittest.TestResult.addSkip",
+                    "line": 2442,
+                    "stance": "support"
+                  },
+                  {
+                    "url": "https://github.com/pytest-dev/pytest/blob/9.2.0/src/_pytest/unittest.py",
+                    "line": 312,
+                    "stance": "support"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "synthetic_stance_change": "disputed"
+    }
+  }
+}
