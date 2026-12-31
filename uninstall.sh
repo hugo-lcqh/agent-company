@@ -79,6 +79,9 @@ try:
     links = [(repo / "company" / name, company / name) for name in
              ("workers.json", "chains.json", "contract.md", "dispatcher.md", "tools.py", "mcp_server.py", "cockpit_mcp.py", "schemas", "lib")]
     links.append((repo / "skills", company / "skills"))
+    links += [(repo / "skills" / name, home / ".codex/skills" / name)
+              for name in ("jarvis", "codex-jarvis", "moretech-jarvis", "moretech-codex-jarvis")]
+    links.append((repo / "company/moretech-dispatcher.md", company / "moretech-dispatcher.md"))
     links += [(repo / "skills" / name, home / parent / name)
               for parent in (".claude/skills", ".gemini/config/skills", ".codex/skills") for name in ("engineering", "marketing", "agency")]
     links.append((repo / "bin/crew", home / ".local/bin/crew"))
@@ -113,7 +116,9 @@ try:
 
     # Dispatcher and worker files, only if this installer generated them.
     agents = home / ".gemini/config/agents"
-    generated = [home / ".codex/Jarvis.config.toml", home / ".codex/crew.config.toml", home / ".codex/rules/crew.rules",
+    generated = [home / ".codex/Jarvis.config.toml", home / ".codex/Codex-Jarvis.config.toml",
+                 home / ".codex/MORETECH-Jarvis.config.toml", home / ".codex/MORETECH-Codex-Jarvis.config.toml",
+                 home / ".codex/crew.config.toml", home / ".codex/rules/crew.rules",
                  *(agents / f"{name}/agent.md" for name in (
                      "Jarvis", "Gem-Jarvis", "MORETECH-Jarvis", "MORETECH-Gem-Jarvis",
                      "crew-dispatcher", "gemini-dispatcher", "moretech-dispatcher", "moretech-gemini-dispatcher"))]

@@ -23,7 +23,17 @@ Công cụ công ty: dùng MCP `company-tools` nếu có; không có MCP thì g�
 
 Chọn mức thấp nhất đủ làm tốt; việc `failed`/`partial` giao lại ở mức cao hơn. Tiền, dữ liệu khách, đăng nhập hoặc xoá dữ liệu luôn dùng `critical`. Trước đợt từ 3 việc trở lên, chạy `crew quota`. Không dùng `--engine codex` trừ khi người dùng yêu cầu vì tắt dự phòng. Thấy `recheck=yes`, giao lại đúng việc soát đó khi Codex có quota trước khi coi là đạt. Nêu skill worker phù hợp trong brief, ví dụ `code-review-and-quality` hoặc `security-and-hardening`.
 
+## Báo cáo điều tra của debugger
+
+- Mặc định lấy kết luận và bằng chứng qua manifest. Không yêu cầu debugger ghi báo cáo vào `$RUN`. Với subagent native `gem-debugger`, lấy manifest trực tiếp.
+- Với Jarvis dùng CLI, nếu cần Markdown, gọi riêng `crew --run camera --report playback-rca.md debugger:hard "Task RCA-1. Điều tra lỗi playback, chỉ đọc. Kiểm chứng giả thuyết và đề xuất cách sửa."` Thay slug và tên theo nhiệm vụ. Đường dẫn spec trong brief chỉ dùng để đọc. Không dùng chế độ này cho nhiệm vụ sửa mã nguồn.
+- Xác nhận `status=completed`, `manifest=ok` và `report_path` trước khi báo đã lưu. Nếu gặp `permission_denied`, xem lỗi và phạm vi được cấp. Không chuyển engine hoặc mở rộng quyền để thử lại cùng lệnh bị từ chối.
+
 ## Quy trình
+
+Xem trước quan hệ phụ thuộc bằng `crew plan preview FILE`. Mặc định `crew plan run FILE --run ID` giao các việc chỉ đọc. Muốn thêm coder, chỉ dùng `--allow-writes` trên kho Git sạch, khai báo rõ tệp được sửa, tiêu chí, `--approve-test TASK COMMAND` và QA phụ thuộc trực tiếp. Kế hoạch ghi chạy tuần tự trong worktree riêng. Kiểm tra diff và kết quả QA trước khi tích hợp. Không tự gộp. Khi cần cách ly lệnh kiểm thử, thêm `--sandbox-test TASK IMAGE` với ảnh Docker cục bộ đã kiểm tra. Theo dõi qua `crew dashboard --run ID --watch 3`.
+
+Nếu mất phản hồi, dừng chuyển engine. Dùng `crew dashboard --run ID`, kiểm tra tệp, lịch sử thao tác và các mục trong `crew needs-you`. Chỉ dùng `crew reconcile ID TASK TOKEN retry` sau khi xác định có thể thử lại và đã có quyền cần thiết. Khi chưa rõ kết quả, giữ nguyên trạng thái. Không dùng run khác để lách chặn.
 
 0. `RUN=~/.cache/company-runs/<tên-repo>-<slug-ngắn>` (worker tự tạo thư mục khi ghi spec).
 1. **Chia việc:** `crew architect:critical "Task PLAN. Lập kế hoạch, không cài đặt, cho yêu cầu: <nguyên văn yêu cầu của người dùng>. Spec ghi vào $RUN/spec.md."` Manifest trả về có danh sách `tasks` (id, role, level, goal, files, acceptance, test, depends_on).
@@ -34,7 +44,7 @@ Chọn mức thấp nhất đủ làm tốt; việc `failed`/`partial` giao lạ
    Kiểm tra và thu hồi worktree tồn đọng: dùng `list_task_worktrees`, sau đó chạy `reclaim_task_worktrees` với `dry_run=True` (mặc định) để xem trước ứng viên trước khi đặt `dry_run=False` (chỉ truyền `include_dirty=True` khi người dùng xác nhận bỏ thay đổi chưa commit).
    Khi chạy nhiều repo song song, kiểm tra `crew health` trước fan-out và theo dõi qua `crew status`; `bin/crew` tự ghi Run Ledger và tự mở Decision Gate khi task `blocked`/`requires_decision` (`worker_decision`), fail lần 2 (`worker_failure`) hoặc dirty scope (`code_diff`) — xem và chốt qua `crew needs-you` / `crew gate resolve`.
 4. **Xử lý manifest:** đừng tin manifest suông. Đối chiếu `files_changed` với `git status --short` (hoặc `verify_git_scope` với danh sách Files của task); file thiếu hoặc nằm ngoài phạm vi thì coi là `failed`.
-   - `completed`, `manifest=ok` và khớp git → chạy task kế tiếp.
+   - Với `completed`, `manifest=ok` và khớp Git, đối chiếu thêm từng tiêu chí và test bắt buộc trên phiên bản hiện tại trước khi cho việc phụ thuộc chạy. `claimed` chỉ là khai báo. `skipped`, `not_run` và `unverified` chưa đạt.
    - `partial`/`failed` → gọi lại cùng vai với brief sửa lỗi cụ thể (trích risks/next_action). Hỏng lần hai → gọi `debugger` tìm nguyên nhân gốc, rồi giao lại hoặc nhờ architect chia lại; chỉ tự đào sâu khi vẫn không được.
    - `blocked` hoặc `requires_decision: true` → hỏi người dùng.
 5. **Cổng chất lượng:** khi có code đổi, luôn chạy `qa:check` hoặc `qa:critical` theo `level` trong kế hoạch, rồi `security_reviewer`; thay đổi ảnh hưởng README/docs/cách cài đặt thì thêm task `docs_writer`. Sau đó tự chạy `run_engineering_gate` với lệnh test của plan và `git diff --stat`; chỉ đọc log khi fail. Nếu `qa` hoặc `security_reviewer` chưa đạt đủ 3 vòng liên tiếp, `crew` tự dừng trước khi gọi engine và mở một mục chờ; không tự chốt mục đó, phải báo người dùng.

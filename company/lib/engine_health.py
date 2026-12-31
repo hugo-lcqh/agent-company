@@ -2,7 +2,7 @@
 
 Pure Python 3.12+ standard library implementation providing:
 - Failure classification separating `account_blocked` from `quota_exceeded`,
-  `timeout`, and generic `failed`.
+  `permission_denied`, `timeout`, and generic `failed`.
 - Cooldown duration parsing (`Resets in ...`, `CREW_COOLDOWN`, `CREW_BLOCKED_COOLDOWN`)
   compatible with `bin/crew` and `cooldowns.json`.
 - Sliding-window aggregation over SQLite Run Ledger `attempts`, active `cooldowns.json`,
@@ -51,6 +51,12 @@ ACCOUNT_BLOCKED_RE = re.compile(
     re.IGNORECASE,
 )
 
+PERMISSION_DENIED_RE = re.compile(
+    r"\b(?:user denied permission for|permission check failed for)\s+[a-z_]+"
+    r"|\b(?:write_file|edit_file)\b[^\n]{0,100}\bpermission denied\b",
+    re.IGNORECASE,
+)
+
 QUOTA_RE = re.compile(
     r"usage limit|"
     r"quota reached|"
@@ -91,10 +97,12 @@ def parse_duration_seconds(value: str | int | float, *, label: str = "duration")
 
 
 def classify_failure(text: str | None, timed_out: bool = False) -> str:
-    """Classify an engine failure into 'timeout', 'account_blocked', 'quota_exceeded', or 'failed'."""
+    """Tool denials are terminal for this task, not a provider cooldown."""
     if timed_out:
         return "timeout"
     body = text or ""
+    if PERMISSION_DENIED_RE.search(body):
+        return "permission_denied"
     if ACCOUNT_BLOCKED_RE.search(body):
         return "account_blocked"
     if QUOTA_RE.search(body):

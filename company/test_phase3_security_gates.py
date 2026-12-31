@@ -75,6 +75,7 @@ if str(COMPANY_DIR) not in sys.path:
 
 import tools  # noqa: E402
 from lib import gate_checks, memory_guard  # noqa: E402
+from test_codex_provider import write_provider_config
 
 
 EXPECTED_ROLES: frozenset[str] = frozenset(
@@ -550,6 +551,7 @@ class TestPhase3SecretIsolation(unittest.TestCase):
         self.assertNotEqual(bad_proc.returncode, 0)
 
     def test_crew_clean_env_real_spawned_worker_subprocess(self) -> None:
+        write_provider_config(self.tmp / "codex_home")
         fake_co = self.tmp / "company"
         fake_co.mkdir()
         for name in ("workers.json", "chains.json", "contract.md", "tools.py", "schemas", "lib"):
@@ -607,7 +609,7 @@ class TestPhase3SecretIsolation(unittest.TestCase):
                 )
 
                 manifest = {{
-                    "task_id": "P3-ENV-PROBE",
+                    "task_id": _.split()[1].rstrip("."),
                     "status": "completed",
                     "summary": "Captured worker environment.",
                     "files_changed": [],
@@ -1134,7 +1136,11 @@ class TestPhase3RatchetGatesAndEngineeringGate(unittest.TestCase):
                 write_log_to_runs=True,
             )
         self.assertEqual(res_clean["status"], "passed", res_clean)
-        self.assertTrue(res_clean["security_passed"])
+        if "bandit not installed" in res_clean["log_preview"]:
+            self.assertIsNone(res_clean["security_passed"])
+            self.assertEqual(res_clean["checks"]["bandit"], "skipped")
+        else:
+            self.assertTrue(res_clean["security_passed"])
         self.assertTrue(res_clean["static_gates"]["secret_scan"]["passed"])
         skipped = {s["file"]: s["reason"] for s in res_clean["static_gates"]["secret_scan"]["skipped_files"]}
         self.assertEqual(skipped.get("image.bin"), "binary")

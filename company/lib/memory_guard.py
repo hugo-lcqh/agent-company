@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime
 import errno
+import fcntl
 import hashlib
 import os
 import re
@@ -24,8 +25,11 @@ import secrets
 import stat
 import sys
 import threading
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from . import secret_patterns
 
@@ -64,16 +68,83 @@ _REPO_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _WRITE_LOCKS_GUARD = threading.Lock()
 _WRITE_LOCKS: dict[str, threading.Lock] = {}
+_LOCK_RETRY_LIMIT = 8
+_LOCK_TIMEOUT = 10.0
 
 
 def _get_path_lock(path: Path) -> threading.Lock:
-    key = str(path)
+    parent_real = os.path.realpath(str(path.parent))
+    key = os.path.join(parent_real, path.name)
     with _WRITE_LOCKS_GUARD:
         lock = _WRITE_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
             _WRITE_LOCKS[key] = lock
         return lock
+
+
+def _memory_lock_path(target_path: Path) -> Path:
+    return target_path.parent / f".{target_path.name}.lock"
+
+
+@contextmanager
+def _acquire_memory_write_lock(target_path: Path, memory_root: Path) -> Iterator[tuple[int, int]]:
+    """Pin the target directory throughout the read, modify, replace transaction."""
+    with _get_path_lock(target_path):
+        _check_no_symlink_ancestors(target_path, label="Memory file")
+        _reject_symlink(target_path, "Memory file")
+        _ensure_secure_memory_dirs(target_path.parent, memory_root)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = target_path.parent.absolute()
+        # Only the built-in macOS /var, /tmp, /etc aliases may be resolved.
+        if sys.platform == "darwin" and "/" + directory.parts[1] in _MACOS_SYSTEM_ROOT_SYMLINKS:
+            directory = Path("/private").joinpath(*directory.parts[1:])
+        parent = os.open(directory.anchor, flags)
+        try:
+            for part in directory.parts[1:]:
+                child = os.open(part, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            lock = _memory_lock_path(target_path).name
+            open_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            for attempt in range(_LOCK_RETRY_LIMIT):
+                try:
+                    fd = os.open(lock, open_flags, 0o600, dir_fd=parent)
+                    break
+                except FileNotFoundError:
+                    if attempt + 1 == _LOCK_RETRY_LIMIT:
+                        raise
+                    time.sleep(0.002)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EMLINK, errno.EISDIR):
+                        raise ValueError("Memory lock must be a regular file, never a symlink") from exc
+                    raise
+            try:
+                meta = os.fstat(fd)
+                if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
+                        or meta.st_uid != os.getuid()):
+                    raise ValueError("Memory lock must be a private regular file")
+                os.fchmod(fd, 0o600)
+                deadline = time.monotonic() + _LOCK_TIMEOUT
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError as exc:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Memory is busy. Retry the append later.") from exc
+                        time.sleep(0.025)
+                current = os.stat(lock, dir_fd=parent, follow_symlinks=False)
+                if current.st_nlink != 1 or not os.path.samestat(meta, current):
+                    raise ValueError("Memory lock changed during acquisition")
+                _check_no_symlink_ancestors(target_path, label="Memory file")
+                if not os.path.samestat(os.fstat(parent), os.lstat(target_path.parent)):
+                    raise ValueError("Memory directory changed during acquisition")
+                yield parent, fd
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent)
 
 
 def _sanitize_label(label: Any) -> str:
@@ -102,8 +173,7 @@ def quote_untrusted_text(label: str, text: str, escape_dollar: bool = False) -> 
     for source in (safe_label, body):
         for match in _GT_RUN_RE.finditer(source):
             run_len = len(match.group(0))
-            if run_len > max_gt:
-                max_gt = run_len
+            max_gt = max(max_gt, run_len)
 
     fence_width = max(3, max_gt + 1)
     open_fence = "<" * fence_width
@@ -152,6 +222,8 @@ def _read_regular_file_bounded(
     *,
     max_bytes: int,
     label: str = "File",
+    parent_fd: int | None = None,
+    errors: str = "replace",
 ) -> str:
     """Read a regular file without following symlinks and enforcing a strict byte ceiling."""
     raw_str = str(path)
@@ -159,7 +231,7 @@ def _read_regular_file_bounded(
         raise ValueError(f"{label} path must not contain null bytes")
 
     # Pre-check via lstat to provide a clear error message on symlinks before open().
-    st_pre = os.lstat(path)
+    st_pre = os.lstat(path, dir_fd=parent_fd)
     if stat.S_ISLNK(st_pre.st_mode):
         raise ValueError(f"{label} must not be a symlink: {path}")
     if not stat.S_ISREG(st_pre.st_mode):
@@ -171,7 +243,7 @@ def _read_regular_file_bounded(
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(raw_str, flags)
+        fd = os.open(raw_str, flags | os.O_NONBLOCK, dir_fd=parent_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"{label} must not be a symlink: {path}") from exc
@@ -192,7 +264,7 @@ def _read_regular_file_bounded(
 
     if len(data) > max_bytes:
         raise ValueError(f"{label} exceeds maximum size of {max_bytes} bytes: {path}")
-    return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors=errors)
 
 
 def check_memory_hygiene(
@@ -277,7 +349,7 @@ def resolve_memory_root(memory_root: str | Path | None = None) -> Path:
 def compute_repo_slug(repo_path: str | Path) -> str:
     """Compute collision-resistant `<safe-repo-name>-<sha256(realpath)[:8]>` slug."""
     if not isinstance(repo_path, (str, Path)):
-        raise ValueError("repo_path must be a string or Path")
+        raise ValueError("repo_path must be a string or Path")  # noqa: TRY004 - public validation API
     raw = str(repo_path).strip()
     if not raw:
         raise ValueError("repo_path must not be empty")
@@ -418,37 +490,30 @@ def _format_entry_with_date(entry: str, date_str: str) -> str:
     return "\n".join(lines)
 
 
-def _atomic_write_text_0600(target_path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to `target_path` with 0o600 permissions, rejecting symlinks."""
-    _reject_symlink(target_path, "Memory file")
-    parent = target_path.parent
-    tmp_name = f".{target_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    tmp_path = parent / tmp_name
-
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    payload = content.encode("utf-8")
-    fd = os.open(str(tmp_path), flags, 0o600)
+def _atomic_write_text_0600(parent: int, lock_fd: int, target: Path, content: str) -> None:
+    """Replace only inside the pinned memory directory. Never chmod a pathname."""
+    name = target.name
+    temp = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
     try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+            if not os.path.samestat(os.fstat(stream.fileno()), os.stat(temp, dir_fd=parent, follow_symlinks=False)):
+                raise ValueError("Memory temporary file changed during write")
+            current = os.stat(_memory_lock_path(target).name, dir_fd=parent, follow_symlinks=False)
+            if current.st_nlink != 1 or not os.path.samestat(os.fstat(lock_fd), current):
+                raise ValueError("Memory lock changed during write")
+            if not os.path.samestat(os.fstat(parent), os.lstat(target.parent)):
+                raise ValueError("Memory directory changed during write")
+            _reject_symlink(target, "Memory file")
+            os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
         try:
-            view = memoryview(payload)
-            written = 0
-            while written < len(payload):
-                written += os.write(fd, view[written:])
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-        os.chmod(tmp_path, 0o600)
-        _reject_symlink(target_path, "Memory file")
-        os.replace(tmp_path, target_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
+            os.unlink(temp, dir_fd=parent)
+        except FileNotFoundError:
             pass
         raise
 
@@ -502,25 +567,19 @@ def append_memory_note(
 
     formatted = _format_entry_with_date(entry, effective_date)
 
-    with _get_path_lock(target_path):
-        _check_no_symlink_ancestors(target_path, label="Memory file")
-        _reject_symlink(target_path, "Memory file")
-        _ensure_secure_memory_dirs(target_path.parent, root)
-
-        existing = ""
-        if os.path.lexists(target_path):
+    limit = MAX_MEMORY_WRITE_BYTES if kind.startswith("note:") else MAX_MEMORY_READ_BYTES
+    with _acquire_memory_write_lock(target_path, root) as (parent, lock_fd):
+        try:
             existing = _read_regular_file_bounded(
-                target_path,
-                max_bytes=MAX_MEMORY_WRITE_BYTES,
-                label="Memory file",
+                Path(target_path.name), max_bytes=limit, label="Memory file", parent_fd=parent,
             )
-
-        if existing and not existing.endswith("\n"):
-            new_content = f"{existing}\n{formatted}\n"
-        else:
-            new_content = f"{existing}{formatted}\n"
-
-        _atomic_write_text_0600(target_path, new_content)
+        except FileNotFoundError:
+            existing = ""
+        separator = "" if not existing or existing.endswith("\n") else "\n"
+        new_content = f"{existing}{separator}{formatted}\n"
+        if len(new_content.encode("utf-8")) > limit:
+            raise ValueError(f"Memory file exceeds maximum size of {limit} bytes: {target_path}")
+        _atomic_write_text_0600(parent, lock_fd, target_path, new_content)
 
     return {
         "status": "ok",
@@ -576,14 +635,27 @@ def _read_repo_committed_file(
     return content, None
 
 
-def _cap_markdown_lines(content: str, filename: str, max_lines: int) -> tuple[str, int, int, int]:
+def _cap_markdown_lines(
+    content: str,
+    filename: str,
+    max_lines: int,
+    *,
+    recent: bool = False,
+) -> tuple[str, int, int, int]:
     """Return `(capped_text, total_lines, loaded_lines, truncated_lines)`."""
     lines = content.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     total = len(lines)
     if total <= max_lines:
         return "\n".join(lines), total, total, 0
-    kept = lines[:max_lines]
     omitted = total - max_lines
+    if recent:
+        kept = lines[-max_lines:]
+        notice = (
+            f"({omitted} earlier lines in {filename} not loaded; "
+            f"move details to notes/<topic>.md)"
+        )
+        return "\n".join([notice] + kept), total, max_lines, omitted
+    kept = lines[:max_lines]
     notice = f"({omitted} more lines in {filename} not loaded; move details to notes/<topic>.md)"
     return "\n".join(kept + [notice]), total, max_lines, omitted
 
@@ -621,11 +693,28 @@ def load_memory_context(
     include_repo_committed: bool = True,
     wrap_untrusted: bool = True,
     escape_dollar: bool = False,
+    recent: bool = False,
+    query: str | None = None,
+    max_chars: int | None = None,
 ) -> dict[str, Any]:
-    """Load `MEMORY.md` & `DECISIONS.md` (plus optional repo-committed docs) with line caps & fencing."""
+    """Load `MEMORY.md` & `DECISIONS.md` (plus optional repo-committed docs) with line caps & fencing.
+
+    When `recent=True`, durable store files (`origin == "memory_store"`) exceeding `max_lines`
+    keep the newest `max_lines` lines so recently appended notes remain visible; repo-committed
+    files always keep their leading `max_lines` index lines.
+    """
     if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
         raise ValueError(f"max_lines must be a positive integer, got {max_lines!r}")
+    if not isinstance(recent, bool):
+        raise ValueError(f"recent must be a bool, got {recent!r}")  # noqa: TRY004 - public validation API
 
+    if max_chars is not None and (type(max_chars) is not int or max_chars < 1):
+        raise ValueError("max_chars must be a positive integer")
+    if query is not None and (not isinstance(query, str) or not query.strip()):
+        raise ValueError("query must include keywords")
+    from .retrieval import select
+
+    sections = []
     mem_dir = resolve_memory_dir(scope, repo_path=repo_path, memory_root=memory_root)
     sources: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -643,10 +732,14 @@ def load_memory_context(
         nonlocal any_truncated
         if not text.strip():
             return
+        if query is not None or max_chars is not None:
+            sections.append((label, filename, origin, path, text))
+            return
         capped, total_lines, loaded_lines, truncated_lines = _cap_markdown_lines(
             text,
             filename=filename,
             max_lines=max_lines,
+            recent=recent and origin == "memory_store",
         )
         if truncated_lines > 0:
             any_truncated = True
@@ -719,11 +812,41 @@ def load_memory_context(
                         text=text,
                     )
 
+    if sections:
+        remaining = max_chars if max_chars is not None else 8000
+        sections.sort(key=lambda row: (row[1] != "DECISIONS.md", row[2] != "repo_committed"))
+        for i,(label, filename, origin, path, text) in enumerate(sections):
+            reserve = (len(sections)-i-1)*160
+            cap = min(max_lines, len(text.splitlines()))
+            budget = remaining - reserve - 135
+            while True:
+                body, selection = select(text, query, filename, cap, budget, origin == "repo_committed")
+                if not selection:
+                    body = ""
+                final = quote_untrusted_text(label,body,escape_dollar=escape_dollar) if wrap_untrusted else body
+                display = final if wrap_untrusted else f"## {label}\n{final}"
+                if len(display)+2 <= remaining-reserve:
+                    break
+                if not selection:
+                    raise ValueError("insufficient budget for memory source labels")
+                budget -= len(display)+2-remaining+reserve
+            remaining -= len(display)+2
+            count = len(text.splitlines())
+            if len(selection) < count:
+                warnings.append(f"{label}: selected {len(selection)} of {count} lines")
+                any_truncated = True
+            sources.append({
+                "name": label, "origin": origin, "path": str(path), "total_lines": count,
+                "loaded_lines": len(selection), "truncated_lines": count - len(selection),
+                "selection": selection, "content": final,
+            })
+            rendered_blocks.append(display)
     notes = _list_available_notes(mem_dir)
     return {
         "scope": scope,
         "memory_dir": str(mem_dir),
         "max_lines": max_lines,
+        "recent": recent,
         "wrap_untrusted": wrap_untrusted,
         "sources": sources,
         "notes": notes,

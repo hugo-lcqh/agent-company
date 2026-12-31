@@ -7,11 +7,13 @@ for autonomous agent pipelines.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -30,10 +32,13 @@ if _COMPANY_DIR in sys.path:
     sys.path.remove(_COMPANY_DIR)
 sys.path.insert(0, _COMPANY_DIR)
 
+from lib import acceptance as _acceptance
+from lib import approvals as _approvals
 from lib import engine_health as _engine_health  # noqa: E402
 from lib import gate_checks as _gate_checks  # noqa: E402
 from lib import memory_guard as _memory_guard  # noqa: E402
 from lib import run_ledger as _run_ledger  # noqa: E402
+from lib import test_results as _test_results
 from lib import worktree_ops as _worktree_ops  # noqa: E402
 
 WORKER_SAFE_TOOLS: frozenset[str] = frozenset(
@@ -391,14 +396,18 @@ def run_engineering_gate(
     :param allow_repo_gate_commands: Allow untrusted repo ratchet commands from .agent-company.json (default: False).
     :returns: Test, linter, security, and static gate status along with log file location.
     """
+    if not isinstance(test_command, str) or not test_command.strip():
+        raise ValueError("dispatcher must supply a non-empty test command")
     target_path = Path(worktree_path).resolve()
     log_file = target_path / "tests.log"
     logs: list[str] = []
     gate_env = _build_scrubbed_gate_env()
 
+    test_state = "failed"
     tests_passed = False
-    linter_passed = True
-    security_passed = True
+    linter_passed = None
+    security_passed = None
+    bandit_passed = None
 
     # 1. Run Unit Tests
     logs.append(f"=== 1. Test Command: {test_command} ===")
@@ -413,7 +422,12 @@ def run_engineering_gate(
             text=True,
             check=False,
         )
-        tests_passed = test_res.returncode == 0
+        if test_res.returncode == 0:
+            argv = shlex.split(test_command)
+            if argv:
+                test_state, reason = _test_results.verdict(argv, test_res.stdout + "\n" + test_res.stderr)
+                logs.append("Verification: " + reason)
+        tests_passed = test_state == "passed"
         logs.append(test_res.stdout)
         if test_res.stderr:
             logs.append("[STDERR]\n" + test_res.stderr)
@@ -441,6 +455,7 @@ def run_engineering_gate(
                 logs.append("[STDERR]\n" + ruff_res.stderr)
             logs.append(f"Exit code: {ruff_res.returncode}\n")
         except Exception as exc:
+            linter_passed = False
             logs.append(f"Exception running ruff: {exc}\n")
     else:
         logs.append("=== 2. Linter: ruff not installed in PATH, skipped ===\n")
@@ -465,10 +480,12 @@ def run_engineering_gate(
                 logs.append("[STDERR]\n" + bandit_res.stderr)
             logs.append(f"Exit code: {bandit_res.returncode}\n")
         except Exception as exc:
+            security_passed = False
             logs.append(f"Exception running bandit: {exc}\n")
     else:
         logs.append("=== 3. Security Audit: bandit not installed in PATH, skipped ===\n")
 
+    bandit_passed = security_passed
     # 4. Run Static Gates BEFORE writing log files into worktree_path
     static_gates: dict[str, Any] | None = None
     static_passed = True
@@ -504,10 +521,17 @@ def run_engineering_gate(
         except Exception:
             pass
 
-    all_passed = tests_passed and linter_passed and security_passed and static_passed
+    def outcome(value):
+        return "skipped" if value is None else "passed" if value else "failed"
+
+    checks = {"tests": test_state, "ruff": outcome(linter_passed), "bandit": outcome(bandit_passed),
+              "static": outcome(static_passed) if run_static_gates else "not_run"}
+    all_passed = tests_passed and "failed" not in checks.values()
 
     return {
-        "status": "passed" if all_passed else "failed",
+        "status": "passed" if all_passed else "failed" if "failed" in checks.values() else "unverified",
+        "checks": checks,
+        "fully_verified": set(checks.values()) == {"passed"},
         "tests_passed": tests_passed,
         "linter_passed": linter_passed,
         "security_passed": security_passed,
@@ -625,7 +649,7 @@ def run_marketing_gate(post_path: str) -> dict[str, Any]:
     }
 
 
-def validate_handoff_manifest(manifest_json: str) -> dict[str, Any]:
+def validate_handoff_manifest(manifest_json: str, role: str | None = None, expected_task_id: str | None = None) -> dict[str, Any]:
     """Validate that an inter-agent handoff manifest JSON strictly contains all 9 required fields.
 
     Required fields:
@@ -680,13 +704,7 @@ def validate_handoff_manifest(manifest_json: str) -> dict[str, Any]:
     ]
 
     missing = [f for f in required_fields if f not in data]
-    type_errors: list[str] = []
-
-    if "files_changed" in data and not isinstance(data["files_changed"], list):
-        type_errors.append("Field 'files_changed' must be a list of file paths.")
-    if "requires_decision" in data and not isinstance(data["requires_decision"], bool):
-        type_errors.append("Field 'requires_decision' must be a boolean.")
-
+    type_errors = _acceptance.problems(data, role, expected_task_id)
     is_valid = len(missing) == 0 and len(type_errors) == 0
 
     return {
@@ -782,6 +800,25 @@ class _MultipartFileStream:
         except BaseException:
             self.close()
             raise
+
+    def snapshot(self):
+        """Bind uploads to a private stream whose lifetime follows this context."""
+        digest = hashlib.sha256()
+        with tempfile.TemporaryFile() as temp:
+            remaining = self._file_size
+            while remaining:
+                chunk = self._fp.read(min(remaining, self.CHUNK_SIZE))
+                if not chunk:
+                    raise OSError("Asset shortened before approval")
+                temp.write(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if self._fp.read(1):
+                raise OSError("Asset grew before approval")
+            temp.seek(0)
+            self._fp.close()
+            self._fp = os.fdopen(os.dup(temp.fileno()), "rb")
+        return digest.hexdigest()
 
     def __enter__(self) -> _MultipartFileStream:
         return self
@@ -913,12 +950,31 @@ def _postiz_urlopen(req, timeout):
     return urllib.request.build_opener(_PostizRedirectHandler()).open(req, timeout=timeout)
 
 
-def _postiz_request(method: str, path: str, payload: Any = None) -> Any:
+def _postiz_authorize(gate, action, base_url, api_key, target, payload):
+    """Bind the exact outbound body to the destination, credential and operation."""
+    data = {
+        "action": action, "channel": "postiz",
+        "account": hashlib.sha256((base_url + "\0" + api_key).encode()).hexdigest(),
+        "target": target, "version": "v1",
+        "content": json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False),
+    }
+    if gate:
+        try:
+            if isinstance(gate, str) and _approvals.consume(_run_ledger.RunLedger(), gate, data):
+                return None
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+        return {"status": "blocked", "error": "Approval invalid, expired, consumed or unavailable. Check delivery before retrying."}
+    return {"status": "approval_required", "approval_payload": data, "endpoint": base_url,
+            "message": "Review this payload locally with crew approval. Repeat with approval_gate only after owner approval."}
+
+
+def _postiz_request(method: str, path: str, payload: Any = None, *, config=None) -> Any:
     """Gọi Postiz Public API; raise RuntimeError kèm body lỗi."""
     import urllib.error
     import urllib.request
 
-    base_url, api_key = _get_postiz_config()
+    base_url, api_key = config or _get_postiz_config()
     if not api_key or api_key == "postiz-api-key-placeholder":
         raise RuntimeError("POSTIZ_API_KEY chưa cấu hình (env hoặc ~/.claude/company/postiz.env).")
     headers = {"Authorization": api_key, "User-Agent": "Omnigent-Postiz-Integration/1.0", "Content-Type": "application/json"}
@@ -1400,12 +1456,13 @@ def get_postiz_channels() -> dict[str, Any]:
         }
 
 
-def upload_postiz_asset(file_path: str, timeout_sec: float = 300.0) -> dict[str, Any]:
+def upload_postiz_asset(file_path: str, timeout_sec: float = 300.0, approval_gate: str | None = None) -> dict[str, Any]:
     """Upload an image, banner, or video asset to the self-hosted Postiz server.
 
     Validates timeout_sec and file existence at file_path, then performs a streaming
     multipart/form-data POST to {POSTIZ_API_URL}/upload with Authorization header.
 
+    :param approval_gate: Single-use approved gate for the exact payload. Omit to preview before any write.
     :param file_path: Path to the media file (PNG, JPG, SVG, WebP, MP4, MOV, WebM, etc.).
     :param timeout_sec: Request timeout in seconds (default 300.0 for large video uploads).
     :returns: Dictionary with asset id, remote path/url, and upload status.
@@ -1445,6 +1502,11 @@ def upload_postiz_asset(file_path: str, timeout_sec: float = 300.0) -> dict[str,
     boundary = uuid.uuid4().hex
     try:
         with _MultipartFileStream(path_obj, boundary, mime_type) as body_stream:
+            digest = body_stream.snapshot()
+            denied = _postiz_authorize(approval_gate, "upload", base_url, api_key, path_obj.name,
+                                       {"sha256": digest, "type": mime_type, "bytes": body_stream._file_size})
+            if denied is not None:
+                return denied
             headers = {
                 "Authorization": api_key,
                 "x-api-key": api_key,
@@ -1528,12 +1590,14 @@ def publish_to_postiz(
     channel_post_type: str = "post",
     thread_items: list[dict[str, Any]] | None = None,
     record_gate: bool = False,
+    approval_gate: str | None = None,
 ) -> dict[str, Any]:
     """Create or schedule a post on a connected Postiz integration channel.
 
     Supports standard posts, Video/Reels (with thumbnailTimestamp), Instagram/Facebook Stories,
     Carousels, and Threads chains via thread_items.
 
+    :param approval_gate: Single-use approved gate for the exact payload. Omit to preview before any write.
     :param integration_id: Target social channel integration ID from get_postiz_channels.
     :param content: Post body text/copy (may be empty for Story with media).
     :param scheduled_at_iso: Desired publication time in ISO-8601 format.
@@ -1638,6 +1702,9 @@ def publish_to_postiz(
             "payload_preview": payload,
         }
 
+    denied = _postiz_authorize(approval_gate, "create", base_url, api_key, clean_integration_id, payload)
+    if denied is not None:
+        return denied
     headers = {
         "Authorization": api_key,
         "x-api-key": api_key,
@@ -1651,14 +1718,16 @@ def publish_to_postiz(
         resp_text = ""
         try:
             import httpx
-
+        except ImportError:
+            httpx = None
+        if httpx is not None:
             with httpx.Client(timeout=30.0, follow_redirects=False) as client:
                 resp = client.post(endpoint, headers=headers, json=payload)
                 status_code = resp.status_code
                 resp_text = resp.text
                 if status_code in (200, 201):
                     data = resp.json()
-        except ImportError:
+        else:
             import urllib.request
 
             req_bytes = json.dumps(payload).encode("utf-8")
@@ -1760,12 +1829,14 @@ def edit_postiz_post(
     scheduled_at_iso: str | None = None,
     channel_post_type: str | None = None,
     thread_items: list[dict[str, Any]] | None = None,
+    approval_gate: str | None = None,
 ) -> dict[str, Any]:
     """Sửa bài QUEUE/DRAFT trên Postiz: nội dung, media, giờ đăng, định dạng và chuỗi Threads.
 
     Public API không có PUT/PATCH; POST /posts với value[].id = post_id sẽ ghi đè tại chỗ.
     API không trả media hiện tại nên media_ids BẮT BUỘC: truyền đủ media mong muốn sau khi sửa, [] để bỏ media.
 
+    :param approval_gate: Single-use approved gate for the exact payload. Omit to preview before any write.
     :param post_id: ID bài lấy từ list_postiz_posts.
     :param media_ids: Media của bài sau khi sửa (bắt buộc, [] = không media): media ID hoặc {"id", "path", ...}.
     :param content: Nội dung mới (None = giữ nguyên; "" cho phép xoá caption trên Story có media).
@@ -1858,7 +1929,11 @@ def edit_postiz_post(
                 "settings": settings,
             }],
         }
-        res = _postiz_request("POST", "/posts", payload)
+        config = _get_postiz_config()
+        denied = _postiz_authorize(approval_gate, "edit", *config, clean_post_id, payload)
+        if denied is not None:
+            return denied
+        res = _postiz_request("POST", "/posts", payload, config=config)
         return {"status": "success", "post_id": clean_post_id, "state": post["state"], "publishDate": payload["date"], "response": res}
     except Exception as exc:
         return {"status": "error", "error": _sanitize_error_text(str(exc), _current_postiz_api_key())}
@@ -1923,6 +1998,8 @@ def resolve_decision_gate(
     :param db_path: Optional override path for the SQLite ledger database.
     :returns: Updated gate dict, conflict dict when already resolved differently, not_found dict, or error dict.
     """
+    if os.environ.get("CREW_MORETECH") == "1":
+        return {"status": "blocked", "error": "Owner approval required outside MORETECH."}
     if (denied := _deny_if_worker("resolve_decision_gate")) is not None:
         return denied
     try:
@@ -2122,6 +2199,8 @@ def append_memory_note(
     """
     if (denied := _deny_if_worker("append_memory_note")) is not None:
         return denied
+    if os.environ.get("CREW_MORETECH") == "1" and scope != "moretech":
+        return {"status": "error", "written": False, "error": "MORETECH: use scope moretech"}
     try:
         return _memory_guard.append_memory_note(
             scope=scope,

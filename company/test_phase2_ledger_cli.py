@@ -44,6 +44,7 @@ if str(COMPANY_DIR) not in sys.path:
 
 import tools  # noqa: E402
 from lib import engine_health, run_ledger  # noqa: E402
+from test_codex_provider import write_provider_config
 
 
 def _init_git_repo(repo: Path, branch: str = "main") -> Path:
@@ -241,6 +242,7 @@ def _install_fake_cli_shims(bin_dir: Path) -> None:
         manifest = {
             "task_id": task_id,
             "status": matched.get("status", "completed"),
+            **({"tasks": []} if model == "planner-agy" else {}),
             "summary": matched.get("summary", f"Completed by agy/{model}"),
             "files_changed": matched.get("files_changed", []),
             "tests": matched.get("tests", []),
@@ -281,7 +283,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
         for task in ("R1", "R2", "R3"):
             result = self._run_crew("--run", "review-run", "qa", f"Task {task} review", cwd=repo)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
         calls = (self.fake_home / "shim_calls.jsonl").read_text().splitlines()
         blocked = self._run_crew("--run", "review-run", "qa", "Task R4 review", cwd=repo)
         self.assertEqual(blocked.returncode, 2, blocked.stderr)
@@ -299,19 +301,19 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         gate = next(g for g in ledger.list_needs_you(status="pending", source="worker_failure")["items"]
                     if g["title"] == "Giới hạn vòng soát: qa")
         self.assertEqual(self._run_crew("gate", "resolve", gate["gate_id"], "approved").returncode, 0)
-        self.assertEqual(self._run_crew("--run", "review-run", "qa", "Task R7 review", cwd=repo).returncode, 0)
+        self.assertEqual(self._run_crew("--run", "review-run", "qa", "Task R7 review", cwd=repo).returncode, 1)
 
     def test_review_parallel_counts_once_and_does_not_block_other_roles(self) -> None:
         repo = _init_git_repo(self.tmp / "parallel_review_repo")
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
         parallel = self._run_crew("--run", "parallel-run", "qa", "Task P1 review",
                                   "qa", "Task P2 review", cwd=repo)
-        self.assertEqual(parallel.returncode, 0, parallel.stderr)
+        self.assertEqual(parallel.returncode, 1, parallel.stderr)
         ledger = run_ledger.RunLedger(self.db_path)
         self.assertEqual(ledger.review_round_limit("parallel-run", "qa", "P3", True)["rounds"], 1)
         for task in ("P3", "P4"):
             self.assertEqual(self._run_crew("--run", "parallel-run", "qa", f"Task {task} review",
-                                            cwd=repo).returncode, 0)
+                                            cwd=repo).returncode, 1)
         mixed = self._run_crew("--run", "parallel-run", "qa", "Task P5 review",
                                "coder", "Task C1 work", cwd=repo)
         self.assertEqual(mixed.returncode, 2)
@@ -420,7 +422,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
         for task in ("R1", "R2", "R3"):
             res = self._run_crew("--run", "conc-limit", "qa", f"Task {task} review", cwd=repo)
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
         calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
 
         # Race two OS `bin/crew` processes at round 4: both must block on the exact same single gate.
@@ -460,7 +462,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             ]
         )
         for rc, _, stderr in pair_ok:
-            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(rc, 1, stderr)
             self.assertNotIn("database is locked", stderr.lower())
             self.assertNotIn("ledger warning", stderr.lower())
         self.assertEqual(ledger.review_round_limit("conc-two", "qa", "C3", True)["rounds"], 2)
@@ -471,7 +473,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
         for _ in range(2):
             res = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
         # Round 3 completes DOC1 -> resets counter and persists pass marker on attempt.
         self._set_shim_rules([{"action": "ok", "status": "completed"}])
         res3 = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
@@ -481,7 +483,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
         for expected_rounds in (1, 2, 3):
             res = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
             ledger = run_ledger.RunLedger(self.db_path)
             if expected_rounds < 3:
                 self.assertEqual(
@@ -498,7 +500,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         )
         # Another document (DOC2) in the same operations run must not be blocked.
         doc2 = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC2 review", cwd=repo)
-        self.assertEqual(doc2.returncode, 0, doc2.stderr)
+        self.assertEqual(doc2.returncode, 1, doc2.stderr)
 
         # Resolving the gate as `resolved` (not only `approved`) must also reset the counter.
         ledger = run_ledger.RunLedger(self.db_path)
@@ -508,7 +510,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         )
         self.assertEqual(self._run_crew("gate", "resolve", gate["gate_id"], "resolved").returncode, 0)
         unblocked = self._run_crew("--run", "ops-rerun", "business_reviewer", "Task DOC1 review", cwd=repo)
-        self.assertEqual(unblocked.returncode, 0, unblocked.stderr)
+        self.assertEqual(unblocked.returncode, 1, unblocked.stderr)
 
         # Engine failures on readonly role (`security_reviewer`) must never count as review rounds.
         self._set_custom_chains({"review": [{"engine": "codex", "model": "rev-m"}]})
@@ -526,7 +528,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         # Inferred `repo:...` run (no --run, no CREW_RUN_ID, no spec slug)
         for task in ("W1", "W2", "W3"):
             res = self._run_crew("qa", f"Task {task} check", cwd=repo)
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
         blocked_fresh = self._run_crew("qa", "Task W4 check", cwd=repo)
         self.assertEqual(blocked_fresh.returncode, 2, blocked_fresh.stderr)
 
@@ -540,11 +542,11 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             conn.close()
         # After 24h, `repo:` rounds expire so CLI allows QA again.
         allowed_after_24h = self._run_crew("qa", "Task W5 check", cwd=repo)
-        self.assertEqual(allowed_after_24h.returncode, 0, allowed_after_24h.stderr)
+        self.assertEqual(allowed_after_24h.returncode, 1, allowed_after_24h.stderr)
 
         # Explicit non-`repo:` run does NOT expire after 24h.
         for task in ("E1", "E2", "E3"):
-            self.assertEqual(self._run_crew("--run", "explicit-24h", "qa", f"Task {task} check", cwd=repo).returncode, 0)
+            self.assertEqual(self._run_crew("--run", "explicit-24h", "qa", f"Task {task} check", cwd=repo).returncode, 1)
         conn = ledger._open_connection()
         try:
             conn.execute("UPDATE attempts SET finished_at = finished_at - 90000 WHERE run_id = ?", ("explicit-24h",))
@@ -553,7 +555,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         still_blocked = self._run_crew("--run", "explicit-24h", "qa", "Task E4 check", cwd=repo)
         self.assertEqual(still_blocked.returncode, 2, still_blocked.stderr)
 
-    def test_review_round_limit_ledger_errors_do_not_block(self) -> None:
+    def test_no_dispatch_if_ledger_cannot_reserve(self) -> None:
         repo = _init_git_repo(self.tmp / "bad_ledger_repo")
         self._set_shim_rules([{"action": "ok", "status": "completed"}])
 
@@ -581,9 +583,14 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
                     cwd=repo,
                     extra_env={"CREW_LEDGER_DB": str(bad_db)},
                 )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("manifest=ok", res.stdout)
-                self.assertIn("ledger warning", res.stderr)
+                if label == "broken_schema" and res.returncode == 0:
+                    # The ledger may repair a missing table at startup. Require a durable receipt.
+                    with sqlite3.connect(str(bad_db)) as check:
+                        self.assertEqual(check.execute("SELECT state FROM dispatch_receipts").fetchone()[0], "confirmed")
+                else:
+                    self.assertNotEqual(res.returncode, 0, res.stderr)
+                    self.assertNotIn("manifest=ok", res.stdout)
+                    self.assertIn("ledger warning", res.stderr)
         self.assertEqual(sentinel.read_bytes(), b"KEEP")
 
     def test_review_round_limit_failed_attempt_cannot_spoof_completed_mark(self) -> None:
@@ -591,12 +598,12 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self._set_custom_chains({"think": [{"engine": "codex", "model": "qa-m"}]})
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
         for task in ("S1", "S2"):
-            self.assertEqual(self._run_crew("--run", "spoof-run", "qa", f"Task {task} review", cwd=repo).returncode, 0)
+            self.assertEqual(self._run_crew("--run", "spoof-run", "qa", f"Task {task} review", cwd=repo).returncode, 1)
         # Engine failure whose stderr happens to equal the internal `_PASSED_MARK` must NOT reset rounds.
         self._set_shim_rules([{"action": "fail", "stderr": "task_completed\n"}])
         self.assertEqual(self._run_crew("--run", "spoof-run", "qa", "Task S3E review", cwd=repo).returncode, 1)
         self._set_shim_rules([{"action": "ok", "status": "partial"}])
-        self.assertEqual(self._run_crew("--run", "spoof-run", "qa", "Task S4 review", cwd=repo).returncode, 0)
+        self.assertEqual(self._run_crew("--run", "spoof-run", "qa", "Task S4 review", cwd=repo).returncode, 1)
         calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
         blocked = self._run_crew("--run", "spoof-run", "qa", "Task S5 review", cwd=repo)
         self.assertEqual(blocked.returncode, 2, f"Engine failure stderr reset review rounds: {blocked.stdout}\n{blocked.stderr}")
@@ -612,7 +619,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             res = self._run_crew(
                 "--run", "ops-pii-cli", "business_reviewer", "Task 0987654321 review", cwd=repo
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
 
         calls_before = len((self.fake_home / "shim_calls.jsonl").read_text(encoding="utf-8").splitlines())
         blocked = self._run_crew(
@@ -627,7 +634,8 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         other = self._run_crew(
             "--run", "ops-pii-cli", "business_reviewer", "Task 0911223344 review", cwd=repo
         )
-        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertEqual(other.returncode, 1, other.stderr)
+        self.assertEqual(len((self.fake_home / "shim_calls.jsonl").read_text().splitlines()), calls_before + 1)
 
         ledger = run_ledger.RunLedger(self.db_path)
         task_row = ledger.get_task("ops-pii-cli", "0987654321")
@@ -648,7 +656,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         reopened = self._run_crew(
             "--run", "ops-pii-cli", "business_reviewer", "Task 0987654321 review", cwd=repo
         )
-        self.assertEqual(reopened.returncode, 0, reopened.stderr)
+        self.assertEqual(reopened.returncode, 1, reopened.stderr)
 
     def setUp(self) -> None:
         self.tmp_obj = tempfile.TemporaryDirectory()
@@ -672,6 +680,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
 
         self.fake_home = self.tmp / "home"
         self.fake_home.mkdir(parents=True, exist_ok=True)
+        write_provider_config(self.fake_home / ".codex")
         self.fake_bin = self.tmp / "bin"
         _install_fake_cli_shims(self.fake_bin)
 
@@ -686,6 +695,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         env.pop("CREW_COOLDOWN", None)
         env.pop("CREW_BLOCKED_COOLDOWN", None)
         env["HOME"] = str(self.fake_home)
+        env.pop("CODEX_HOME", None)
         env["PATH"] = f"{self.fake_bin}{os.pathsep}{env.get('PATH', '')}"
         env["CREW_COMPANY_DIR"] = str(self.company_dir)
         env.update(self.run_state_env)
@@ -786,8 +796,12 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         for slug, expected in (("actual-plan", [str(self.runs_dir / "actual-plan")]), ("linked", [])):
             with self.subTest(slug=slug):
                 proc = self._run_crew(
-                    "architect", f"Spec ghi vào {self.runs_dir}/{slug}/spec.md", cwd=repo,
+                    "--engine", "codex", "architect", f"Spec ghi vào {self.runs_dir}/{slug}/spec.md", cwd=repo,
                 )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("outcome_unknown", proc.stdout)
+                proc = self._run_crew("--engine", "agy", "architect",
+                                      f"Task Independent. Spec ghi vào {self.runs_dir}/{slug}/spec.md", cwd=repo)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(len(proc.stdout.splitlines()), 2, proc.stdout)
                 calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
@@ -1081,17 +1095,17 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             proc = self._run_crew(*subcmd, extra_env={"CREW_LEDGER_DB": str(live_link_db)})
             self.assertNotEqual(proc.returncode, 0, f"{subcmd} should fail on symlink DB")
 
-        # Worker dispatch remains resilient when CREW_LEDGER_DB is a symlink
+        # Never launch a writer without a durable reservation.
         repo = _init_git_repo(self.tmp / "resilient_repo")
         self._set_shim_rules([{"action": "ok", "task_id": "T-SAFE"}])
         worker_proc = self._run_crew(
             "coder",
-            "Task T-SAFE finish despite bad DB",
+            "Task T-SAFE must stop before launch",
             cwd=repo,
             extra_env={"CREW_LEDGER_DB": str(live_link_db)},
         )
-        self.assertEqual(worker_proc.returncode, 0, worker_proc.stderr)
-        self.assertIn("manifest=ok", worker_proc.stdout)
+        self.assertNotEqual(worker_proc.returncode, 0, worker_proc.stderr)
+        self.assertNotIn("manifest=ok", worker_proc.stdout)
         self.assertIn("ledger warning", worker_proc.stderr)
         self.assertEqual(target_sentinel.read_bytes(), b"UNTOUCHED")
 
@@ -1167,7 +1181,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             "Task T-REQ-DEC (spec: /tmp/company-runs/demo-spec/spec.md). Goal: decision",
             cwd=repo,
         )
-        self.assertEqual(dec_proc.returncode, 0, dec_proc.stderr)
+        self.assertEqual(dec_proc.returncode, 1, dec_proc.stderr)
         self.assertEqual(ledger.get_task("demo-spec", "T-REQ-DEC")["status"], "needs_you")
         self.assertEqual(ledger.get_run("demo-spec")["status"], "waiting_decision")
         wd_gates = [
@@ -1196,7 +1210,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             "Task T-BLK (spec: /tmp/company-runs/demo-spec/spec.md). Goal: blocked",
             cwd=repo,
         )
-        self.assertEqual(blk_proc.returncode, 0, blk_proc.stderr)
+        self.assertEqual(blk_proc.returncode, 1, blk_proc.stderr)
         self.assertEqual(ledger.get_task("demo-spec", "T-BLK")["status"], "blocked")
         blk_gates = [
             g
@@ -1210,13 +1224,13 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             [
                 {
                     "prompt_contains": "T-RETRY-FAIL",
-                    "action": "fail",
+                    "action": "ok", "status": "failed",
                     "stderr": "unit test assertion failed",
                 }
             ]
         )
         f1 = self._run_crew(
-            "coder",
+            "debugger",
             "Task T-RETRY-FAIL (spec: /tmp/company-runs/demo-spec/spec.md). Goal: fail twice",
             cwd=repo,
         )
@@ -1225,7 +1239,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         self.assertEqual(ledger.list_needs_you(status="pending", source="worker_failure")["count"], 0)
 
         f2 = self._run_crew(
-            "coder",
+            "debugger",
             "Task T-RETRY-FAIL (spec: /tmp/company-runs/demo-spec/spec.md). Goal: fail twice",
             cwd=repo,
         )
@@ -1364,14 +1378,20 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         )
 
         p1 = self._run_crew(
-            "coder",
+            "debugger",
             "Task T-PII-DEC (spec: /tmp/company-runs/pii-spec/spec.md). Goal: pii decision",
             cwd=repo,
         )
-        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(p1.returncode, 1, p1.stderr)
 
+        p_approval = self._run_crew(
+            "--engine", "agy", "coder",
+            "Task T-PII-DEC-REVIEW (spec: /tmp/company-runs/pii-spec/spec.md). Goal: pii decision",
+            cwd=repo,
+        )
+        self.assertEqual(p_approval.returncode, 1, p_approval.stderr)
         p_stdout = self._run_crew(
-            "coder",
+            "--engine", "agy", "coder",
             "Task T-PII-STDOUT (spec: /tmp/company-runs/pii-spec/spec.md). Goal: pii stdout",
             cwd=repo,
         )
@@ -1379,17 +1399,17 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
 
         # Trigger 2 failures via valid manifest with status='failed' to open worker_failure gate with leaky summary
         f1 = self._run_crew(
-            "coder",
+            "debugger",
             "Task T-PII-FAIL2 (spec: /tmp/company-runs/pii-spec/spec.md). Goal: pii fail2",
             cwd=repo,
         )
-        self.assertEqual(f1.returncode, 0, f1.stderr)
+        self.assertEqual(f1.returncode, 1, f1.stderr)
         f2 = self._run_crew(
-            "coder",
+            "debugger",
             "Task T-PII-FAIL2 (spec: /tmp/company-runs/pii-spec/spec.md). Goal: pii fail2",
             cwd=repo,
         )
-        self.assertEqual(f2.returncode, 0, f2.stderr)
+        self.assertEqual(f2.returncode, 1, f2.stderr)
 
         # Also test dirty_scope failure with PEM + API key + phone in short stderr (code_diff gate)
         self._set_shim_rules(
@@ -1431,7 +1451,8 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
                 self.assertNotIn(secret, excerpt)
 
         gates = ledger.list_needs_you(status="all")["items"]
-        self.assertEqual(len(gates), 3)
+        self.assertEqual(len(gates), 5)
+        self.assertTrue(any(g["task_id"]=="T-PII-STDOUT" and "outcome_unknown" in g["title"] for g in gates))
         self.assertEqual({g["source"] for g in gates}, {"worker_decision", "worker_failure", "code_diff"})
         for gate in gates:
             for field in ("title", "question", "repo_or_channel", "artifact_ref", "options_json"):
@@ -1860,6 +1881,9 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
             extra_env={"CREW_TIMEOUT": "1s", "CREW_COOLDOWN": "15m", "CREW_BLOCKED_COOLDOWN": "4h"},
         )
         self.assertEqual(p1.returncode, 1)
+        self.assertIn("outcome_unknown", p1.stdout)
+        quota_proc = self._run_crew("--engine","agy","coder","Task T-QUOTA",cwd=repo)
+        self.assertEqual(quota_proc.returncode,1)
         calls = self.fake_home / "shim_calls.jsonl"
         self.assertEqual([json.loads(line)["model"] for line in calls.read_text().splitlines()],
                          ["m-blocked", "m-quota"])
@@ -1988,7 +2012,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
                                  ("agy", {"gemini-4-hydrogen-medium", "gemini-4-neon-high"})):
             with self.subTest(engine=engine):
                 calls.write_text("")
-                proc = self._run_crew("--engine", engine, "coder:light", "Task L1",
+                proc = self._run_crew("--run", "work-" + engine, "--engine", engine, "coder:light", "Task L1",
                                       "coder:hard", "Task L2", cwd=repo)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual({json.loads(line)["model"] for line in calls.read_text().splitlines()}, expected)
@@ -2042,7 +2066,7 @@ class Phase2LedgerCliTestSuite(unittest.TestCase):
         saved_httpx = sys.modules.get("httpx")
         sys.modules["httpx"] = None
         try:
-            with mock.patch.dict(os.environ, postiz_env, clear=False):
+            with mock.patch.dict(os.environ, postiz_env, clear=False), mock.patch.object(tools,"_postiz_authorize",return_value=None):
                 with mock.patch.object(tools, "_postiz_urlopen", side_effect=fake_urlopen):
                     # 1) record_gate=False (default) must NOT touch ledger DB
                     res_no_gate = tools.publish_to_postiz(

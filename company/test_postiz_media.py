@@ -47,6 +47,8 @@ class _FakeHTTPResponse:
 
 class PostizMultiFormatTestSuite(unittest.TestCase):
     def setUp(self) -> None:
+        # Transport fixtures exercise already-authorized delivery. Gate coverage lives in test_upgrade.
+        self.enterContext(mock.patch.object(tools,"_postiz_authorize",return_value=None))
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmp_obj.name)
         self.cache_path = self.tmp / "nested" / "postiz_media.json"
@@ -301,7 +303,13 @@ class PostizMultiFormatTestSuite(unittest.TestCase):
             mock.patch.object(urllib.request, "urlopen", side_effect=truncating_urlopen),
         ):
             r_trunc = tools.upload_postiz_asset(str(valid_file))
-        self.assertEqual(r_trunc["status"], "error")
+        # Delivery reads its private copy. Changing the original cannot alter that copy.
+        self.assertEqual(r_trunc["status"], "success")
+        valid_file.write_bytes(b"abc")
+        with tools._MultipartFileStream(valid_file, "test", "video/mp4") as stream:
+            valid_file.write_bytes(b"a")
+            with self.assertRaises(OSError):
+                stream.snapshot()
         self.assertTrue(opened_streams and opened_streams[-1]._fp is None)
 
         # HTTPError preserves status_code, closes FD, and redacts API key
@@ -1039,6 +1047,7 @@ class PostizMultiFormatTestSuite(unittest.TestCase):
 import io, json, sys, urllib.request
 sys.path.insert(0, sys.argv[1])
 import tools
+tools._postiz_authorize = lambda *args: None
 asset_id = sys.argv[3]
 def upload(req, timeout=None):
     b''.join(req.data)

@@ -23,15 +23,19 @@ Việc `failed`/`partial` giao lại ở mức cao hơn; thấy `recheck=yes` th
    Khi tạo bản nháp Postiz chờ duyệt, có thể truyền `record_gate=true` trên `publish_to_postiz` (hoặc gọi `create_decision_gate` với `source="postiz_draft"` / `"zalo_campaign"`, chỉ dùng `post_id` / `queueId` / segment alias, tuyệt đối không PII/secret) để quản lý tập trung qua `crew needs-you`.
 6. **Đăng Postiz** (bạn tự làm, không qua worker): luôn hỏi người dùng xác nhận và DỪNG chờ đồng ý trước upload/đăng/sửa. Sau khi duyệt: `get_postiz_channels()` lấy `integration_id` và `providerIdentifier` → `upload_postiz_asset` cho từng media → `publish_to_postiz`. Mặc định tạo **draft**; chỉ dùng `post_type="schedule"` khi người dùng yêu cầu rõ "lên lịch luôn". Truyền giờ ISO-8601 có `+07:00` qua `scheduled_at_iso` (bắt buộc khi tạo cả draft).
 
+   Mỗi thao tác ghi cần mã duyệt riêng. Gọi không có `approval_gate` để xem trước. Khi nhận `approval_required`, giữ nguyên đối tượng `approval_payload` trong tệp JSON riêng tư. Điều phối viên được phép dùng `crew approval request FILE` rồi `crew approval review FILE --gate GATE` để đối chiếu đích, tài khoản và nội dung với chủ shop. Chỉ chủ thể có quyền mới xác nhận sau khi chủ shop đồng ý. Hồ sơ bị giới hạn không được tự duyệt hay chuyển hồ sơ để vượt quyền.
+
+   Gọi lại đúng thao tác với `approval_gate=GATE`. Công cụ tự sử dụng mã một lần. Không gọi `crew approval consume` trước đó. Khi kết quả chưa rõ, kiểm tra hệ thống đích trước khi xin mã mới. `record_gate` theo dõi bản nháp sau khi tạo và không cấp phép ghi.
+
    Các tham số theo đúng thứ tự và giá trị mặc định trong `company/tools.py`:
 
    ```text
-   upload_postiz_asset(file_path, timeout_sec=300.0)
+   upload_postiz_asset(file_path, timeout_sec=300.0, approval_gate=None)
    publish_to_postiz(integration_id, content, scheduled_at_iso, media_ids=None,
                      post_type="draft", channel_post_type="post", thread_items=None,
-                     record_gate=False)
+                     record_gate=False, approval_gate=None)
    edit_postiz_post(post_id, media_ids, content=None, scheduled_at_iso=None,
-                    channel_post_type=None, thread_items=None)
+                    channel_post_type=None, thread_items=None, approval_gate=None)
    ```
 
    `post_type` là trạng thái tạo bài (`"draft"` / `"schedule"`); `channel_post_type` là định dạng kênh (`"post"` / `"story"`). Không dùng `post_type="story"`. `media_ids` nhận danh sách ID (tra path từ cache upload, mặc định `~/.claude/company/postiz_media.json`) hoặc dict `{"id": "...", "path": "..."}`; thiếu path/không tra được cache thì tool báo lỗi.

@@ -216,7 +216,7 @@ class ToolsLedgerMcpTestSuite(unittest.TestCase):
         saved_httpx = sys.modules.get("httpx")
         sys.modules["httpx"] = None
         try:
-            with mock.patch.dict(os.environ, postiz_env, clear=False):
+            with mock.patch.dict(os.environ, postiz_env, clear=False), mock.patch.object(tools,"_postiz_authorize",return_value=None):
                 with mock.patch.object(tools, "_postiz_urlopen", side_effect=fake_urlopen):
                     # Default record_gate=False must NOT create or write ledger DB
                     res_default = tools.publish_to_postiz(

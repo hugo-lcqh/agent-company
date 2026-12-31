@@ -449,12 +449,20 @@ def _ensure_secure_storage(db_path: Path) -> None:
                     f"Unable to set 0o700 on ledger directory {abs_parent}: {exc}"
                 ) from exc
 
-    # Atomically create/open the DB file with O_NOFOLLOW and enforce 0o600 before sqlite3 opens it.
-    flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    # Closing a second descriptor for a live SQLite file drops the process's POSIX locks.
+    # Only create a missing file here. SQLite owns all descriptors on an existing database.
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(db_path), flags, 0o600)
+    except FileExistsError:
+        current = os.lstat(db_path)
+        if stat.S_ISLNK(current.st_mode):
+            raise ValueError(f"Ledger DB path must not be a symlink: {db_path}") from None
+        if not stat.S_ISREG(current.st_mode):
+            raise ValueError(f"Ledger DB path must be a regular file: {db_path}") from None
+        if stat.S_IMODE(current.st_mode) != 0o600:
+            os.chmod(db_path, 0o600, follow_symlinks=False)
+        return
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"Ledger DB path must not be a symlink: {db_path}") from exc
@@ -923,6 +931,7 @@ class RunLedger:
         outcome: str,
         duration_ms: int | None = None,
         error_excerpt: str | None = None,
+        review_return: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(attempt_id, str) or not attempt_id.strip():
             raise ValueError("attempt_id must be a non-empty string")
@@ -947,6 +956,9 @@ class RunLedger:
                 raise KeyError(f"Unknown attempt_id: {clean_attempt_id}")
 
             now = time.time()
+            if review_return:
+                conn.execute("CREATE TABLE IF NOT EXISTS review_returns(attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE)")
+                conn.execute("INSERT OR IGNORE INTO review_returns VALUES(?)", (clean_attempt_id,))
             if duration_ms is None:
                 computed_ms = max(0, int(round((now - float(existing["started_at"])) * 1000)))
             else:
@@ -1084,11 +1096,12 @@ class RunLedger:
             ).fetchone()[0]
             cutoff = max(float(completed or 0), float(passed or 0), float(approved or 0),
                          now - 86400 if clean_run_id.startswith('repo:') else 0)
+            conn.execute("CREATE TABLE IF NOT EXISTS review_returns(attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE)")
             count = conn.execute(
                 "SELECT COUNT(DISTINCT a.pid) FROM attempts a JOIN tasks t "
                 "ON t.run_id = a.run_id AND t.task_id = a.task_id "
                 "WHERE t.run_id = ? AND t.role = ?" + task_filter +
-                " AND a.outcome = 'ok' AND a.finished_at > ? AND a.pid IS NOT NULL",
+                " AND (a.outcome = 'ok' OR a.attempt_id IN (SELECT attempt_id FROM review_returns)) AND a.finished_at > ? AND a.pid IS NOT NULL",
                 (*task_args, cutoff),
             ).fetchone()[0]
             if count < 3:
@@ -1124,6 +1137,8 @@ class RunLedger:
         run_id: str | None = None,
         task_id: str | None = None,
         artifact_ref: str | None = None,
+        *,
+        _connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         if source not in VALID_GATE_SOURCES:
             raise ValueError(
@@ -1268,7 +1283,7 @@ class RunLedger:
             item["deduplicated"] = False
             return item
 
-        return self._run_write(_tx)
+        return _tx(_connection) if _connection is not None else self._run_write(_tx)
 
     def resolve_decision_gate(
         self,

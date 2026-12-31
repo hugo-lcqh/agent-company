@@ -532,7 +532,11 @@ class SecretIsolationTestSuite(unittest.TestCase):
 
         self.assertEqual(clean_res["status"], "passed")
         self.assertTrue(clean_res["tests_passed"])
-        self.assertTrue(clean_res["security_passed"])
+        if "bandit not installed" in clean_res["log_preview"]:
+            self.assertIsNone(clean_res["security_passed"])
+            self.assertEqual(clean_res["checks"]["bandit"], "skipped")
+        else:
+            self.assertTrue(clean_res["security_passed"])
         self.assertTrue(clean_res["static_gates"]["passed"])
 
         log_path = Path(clean_res["log_path"])

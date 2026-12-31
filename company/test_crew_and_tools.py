@@ -32,6 +32,7 @@ COMPANY_DIR = REPO_DIR / "company"
 sys.path.insert(0, str(COMPANY_DIR))
 
 import tools  # noqa: E402
+from test_codex_provider import ENDPOINT, worker_config, write_provider_config
 
 
 def run_state_env(runs_dir: Path):
@@ -107,6 +108,13 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / "missing")}):
             self.assertEqual(self.crew.codex_usage(), (0, 0))
 
+    def test_server_routing_excludes_account_limits_even_with_openai_default(self):
+        home, _ = self.quota_log(primary=100, weekly=100)
+        write_provider_config(home)
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home)):
+            self.assertEqual(self.crew.codex_usage(), (100, 100))
+            self.assertEqual(self.crew._quota_snapshot({"codex"}), {})
+
     def test_codex_quota_scan_bounds(self):
         home, path = self.quota_log()
         os.environ["CODEX_HOME"] = str(home)
@@ -170,7 +178,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 def engine(entry, *args, **kwargs):
                     calls.append(entry["model"])
                     if failure and len(calls) == 1:
-                        return None, failure
+                        return None, self.crew.dispatch_guard.NotStarted(failure)
                     return self.worker_manifest(), ""
 
                 with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
@@ -179,7 +187,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                          "gemini": (gemini, None), "claude": (0 if gemini == 0 else 100, None),
                      }):
                     self.assertEqual(self.crew.run_task("coder", "quota test", self.crew.workers(),
-                                                       self.crew.chains(), level=level)[0], 0)
+                                                       self.crew.chains(), level=level, explicit_run=f"quota-{primary}-{weekly}-{level}-{len(failure)}")[0], 0)
                 self.assertEqual(calls, expected)
                 self.crew.clear_cooldown("codex/gpt-6.2-sol")
         with closing(sqlite3.connect(self.runs / "ledger.sqlite")) as db:
@@ -194,9 +202,9 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                                 ("account suspended", ["gemini-neon"])):
             with self.subTest(error=error):
                 cache.write_text("{}")
-                engine = mock.Mock(side_effect=[(None, error), (self.worker_manifest(), "")])
+                engine = mock.Mock(side_effect=[(None, self.crew.dispatch_guard.NotStarted(error)), (self.worker_manifest(), "")])
                 with mock.patch.dict(self.crew.ENGINES, agy=engine):
-                    code, _ = self.crew.run_task("coder", "quota test", workers, {"code": chain})
+                    code, _ = self.crew.run_task("coder", "quota test " + error, workers, {"code": chain})
                 self.assertEqual(code, int(len(expected) == 1))
                 self.assertEqual([call.args[0]["model"] for call in engine.call_args_list], expected)
                 self.assertFalse(cache.exists())
@@ -214,7 +222,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
 
         workers = {"coder": {"prompt": "test", "chain": "code", "readonly": True}}
         chains = self.crew.chains()
-        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
+        with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95", CREW_MAX_WORKERS="9"), \
              mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine), \
              mock.patch.object(self.crew, "agy_usage", return_value={}), \
              ThreadPoolExecutor(max_workers=9) as pool:
@@ -238,7 +246,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             self.crew.QUOTA_LOCK.release()
             ledger.record_attempt_finish(live, "ok")
 
-        engine = mock.Mock(return_value=(self.worker_manifest(), ""))
+        engine = mock.Mock(return_value=(self.worker_manifest() | {"task_id": "WAIT1"}, ""))
         workers, chains = self.crew.workers(), self.crew.chains()
         with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
              mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine), \
@@ -315,7 +323,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         home, _ = self.quota_log(20, 10)
         workers, chains = self.crew.workers(), self.crew.chains()
         ok = mock.Mock(return_value=(self.worker_manifest(), ""))
-        failed = mock.Mock(return_value=(None, "429 quota exceeded"))
+        failed = mock.Mock(return_value=(None, self.crew.dispatch_guard.NotStarted("429 quota exceeded")))
         with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="95"), \
              mock.patch.dict(self.crew.ENGINES, codex=failed, agy=ok), \
              mock.patch.object(self.crew, "agy_usage", side_effect=[{"gemini": (0, None)}, {"gemini": (90, None)}]):
@@ -327,14 +335,14 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         def old_login_fails(*args, **kwargs):
             time.sleep(0.02)
             (home / "auth.json").touch()
-            return None, "account suspended"
+            return None, self.crew.dispatch_guard.NotStarted("account suspended")
 
         codex = mock.Mock()
         codex.side_effect = lambda *a, **k: old_login_fails() if codex.call_count == 1 else (self.worker_manifest(), "")
         with mock.patch.dict(os.environ, CODEX_HOME=str(home), CREW_QUOTA_LIMIT="0"), \
              mock.patch.dict(self.crew.ENGINES, codex=codex, agy=ok):
-            for _ in range(2):
-                self.assertEqual(self.crew.run_task("coder", "login changes", workers, chains, level="critical")[0], 0)
+            for job in range(2):
+                self.assertEqual(self.crew.run_task("coder", f"login changes {job}", workers, chains, level="critical")[0], 0)
         self.assertEqual(codex.call_count, 2)
 
     def test_quota_wait_limit_adds_up_and_excludes_engine_time(self):
@@ -342,14 +350,14 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         for last, expected in (({**full, "gemini": free}, 0), (full, 1)):
             snapshots = [full] * 60 + [{**full, "codex": free}] + [full] * 60 + [last]
             with self.subTest(expected=expected), mock.patch.dict(os.environ, CREW_QUOTA_LIMIT="95"), \
-                 mock.patch.dict(self.crew.ENGINES, codex=mock.Mock(return_value=(None, "ordinary error")),
+                 mock.patch.dict(self.crew.ENGINES, codex=mock.Mock(return_value=(None, self.crew.dispatch_guard.NotStarted("ordinary error"))),
                                  agy=mock.Mock(return_value=(self.worker_manifest(), ""))), \
                  mock.patch.object(self.crew, "_quota_snapshot", side_effect=snapshots), \
                  mock.patch.object(self.crew, "_running_quota",
                                    return_value={"codex": [20], "gemini": [], "claude": []}), \
                  mock.patch.object(self.crew, "git_state", return_value=None), \
                  mock.patch.object(self.crew.time, "sleep") as sleep, redirect_stderr(StringIO()) as stderr:
-                code, result = self.crew.run_task("coder", "waits twice", self.crew.workers(), self.crew.chains(),
+                code, result = self.crew.run_task("coder", f"waits twice {expected}", self.crew.workers(), self.crew.chains(),
                                                   level="critical")
                 self.assertEqual((code, sleep.call_count), (expected, 120), result)
                 self.assertEqual(stderr.getvalue().count("chờ quota"), 1)
@@ -509,11 +517,11 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             "task_id": "T1", "status": "completed", "summary": "ok", "files_changed": [],
             "tests": [], "evidence": [], "risks": [], "requires_decision": False, "next_action": "",
         }
-        for payload in (
+        for case, payload in enumerate((
             {"status": "SUCCESS", "response": "[1, 2, 3]"},
             {"status": "SUCCESS", "structured_output": ["not-a-dict"]},
             {"status": "SUCCESS", "response": "true"},
-        ):
+        )):
             with self.subTest(payload=payload):
                 def fake_subproc(cmd, **kwargs):
                     if cmd[0] == "agy":
@@ -528,11 +536,15 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                     self.assertIn("ended without a manifest", err)
                     code, result = self.crew.run_task(
                         "coder", "Task T1", {"coder": {**workers["coder"], "chain": "fallback"}},
-                        chain, explicit_run="non-obj-fallback",
+                        chain, explicit_run=f"non-obj-{case}",
                     )
-                    self.assertEqual(code, 0, result)
-                    self.assertIn('"task_id":"T1"', result)
-                    self.assertIn("codex/second", result)
+                    # SUCCESS without a handoff cannot establish that no write occurred.
+                    self.assertEqual(code, 1, result)
+                    self.assertIn("outcome_unknown", result)
+                    self.assertNotIn("codex/second", result)
+                    with closing(sqlite3.connect(self.runs / "ledger.sqlite")) as conn:
+                        self.assertEqual(conn.execute("SELECT engine, outcome FROM attempts WHERE run_id=?",
+                                                      (f"non-obj-{case}",)).fetchall(), [("agy", "failed")])
 
     def test_run_agy_denies_global_mcp_for_all_roles(self):
         for readonly in (False, True):
@@ -636,8 +648,6 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             if spec["dept"] not in ("engineering", "marketing"):
                 self.assertIn(f"`{role}`", agency)
         self.assertEqual([r for r, s in workers.items() if "web_search" in s], ["researcher"])
-        manifest = {"task_id": "T1", "status": "completed", "summary": "ok", "files_changed": [],
-                    "tests": [], "evidence": [], "risks": [], "requires_decision": False, "next_action": ""}
         model = {"engine": "codex", "model": "test"}
         chain = {"code": [model], "review": [model]}
         expected_kinds = dict.fromkeys(("architect", "coder", "frontend", "qa", "security_reviewer",
@@ -648,15 +658,22 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                                             "ads_strategist", "ads_analyst", "business_reviewer"), "moretech_ops"))
         self.assertEqual(set(expected_kinds), set(workers))
         for role, spec in workers.items():
+            manifest = self.worker_manifest() | {"evidence": ["sample | local:demo | 2026-01-01 | line 1 | supported"]}
+            if role == "architect":
+                manifest["tasks"] = []
             with self.subTest(role=role), mock.patch.object(self.crew, "_planner_write_dir", return_value=self.runs) as write, \
-                 mock.patch.object(self.crew.run_ledger, "RunLedger") as ledger, \
-                 mock.patch.dict(self.crew.ENGINES, {"codex": lambda *a, **k: (manifest, "")}), \
+                 mock.patch.dict(self.crew.ENGINES, {"codex": mock.Mock(return_value=(manifest, ""))}), \
                  mock.patch.object(self.crew, "git_state", return_value=None):
                 single = {role: {**spec, "chain": "code"}}
-                code, result = self.crew.run_task(role, "Task T1", single, chain, explicit_run="test-run")
+                code, result = self.crew.run_task(role, "Task T1", single, chain, explicit_run=f"test-{role}")
                 self.assertEqual(code, 0, result)
                 self.assertEqual(write.called, role in ("architect", "strategist"))
-                self.assertEqual(ledger.return_value.ensure_run.call_args.kwargs["kind"], expected_kinds[role])
+                with closing(sqlite3.connect(self.runs / "ledger.sqlite")) as db:
+                    kind, state = db.execute(
+                        "SELECT kind,state FROM runs JOIN dispatch_receipts ON run_id=run WHERE run=?",
+                        (f"test-{role}",)
+                    ).fetchone()
+                self.assertEqual((kind, state), (expected_kinds[role], "confirmed"))
 
     def test_isolated_workspaces_and_preflight(self):
         roles = ("product_manager", "researcher", "sales_consultant", "customer_success", "data_analyst",
@@ -666,7 +683,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         def invoke(cmd, **kwargs):
             commands.append(cmd)
             Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"task_id": "T1", "status": "completed",
-                "summary": "ok", "files_changed": [], "tests": [], "evidence": [], "risks": [],
+                "summary": "ok", "files_changed": [], "tests": [], "evidence": ["sample | local:demo | 2026-01-01 | line 1 | supported"], "risks": [],
                 "requires_decision": False, "next_action": ""}))
             return subprocess.CompletedProcess(cmd, 0, "", "")
         chain = {"code": [{"engine": "codex", "model": "test"}]}
@@ -706,11 +723,11 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         def invoke(cmd, **kwargs):
             commands.append(cmd)
             Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"task_id": "T1", "status": "completed",
-                "summary": "ok", "files_changed": [], "tests": [], "evidence": [], "risks": [],
-                "requires_decision": False, "next_action": ""}))
+                "summary": "ok", "files_changed": [], "tests": [], "evidence": ["sample | local:demo | 2026-01-01 | line 1 | supported"], "risks": [],
+                "requires_decision": False, "next_action": "", **({"tasks": []} if role == "architect" else {})}))
             return subprocess.CompletedProcess(cmd, 0, "", "")
         with mock.patch.object(self.crew.subprocess, "run", side_effect=invoke), \
-             mock.patch.dict(self.crew.ENGINES, {"agy": lambda *a, **k: (None, "failed")}), \
+             mock.patch.dict(self.crew.ENGINES, {"agy": lambda *a, **k: (None, self.crew.dispatch_guard.NotStarted("failed"))}), \
              mock.patch.object(self.crew, "git_state", return_value=None):
             for role, spec in workers.items():
                 code, result = self.crew.run_task(role, "Task T1", {role: {**spec, "chain": "fallback"}},
@@ -763,7 +780,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         }), encoding="utf-8")
 
         manifest_ok = {
-            "task_id": "T-ENG",
+            "task_id": "T1",
             "status": "completed",
             "summary": "ok",
             "files_changed": [],
@@ -785,7 +802,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             def fake_agy_second_wins(entry, *args, **kwargs):
                 agy_calls.append(entry["model"])
                 if entry["model"] == "a1":
-                    return None, "a1 failed"
+                    return None, mod.dispatch_guard.NotStarted("a1 failed")
                 return manifest_ok, ""
 
             stdout = StringIO()
@@ -811,7 +828,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
 
             def fake_agy_all_fail(entry, *args, **kwargs):
                 agy_fail_calls.append(entry["model"])
-                return None, f"{entry['model']} failed"
+                return None, mod.dispatch_guard.NotStarted(f"{entry['model']} failed")
 
             with mock.patch.dict(mod.ENGINES, {"codex": fake_codex, "agy": fake_agy_all_fail}), \
                  mock.patch.object(mod, "git_state", return_value=None), \
@@ -835,7 +852,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
 
                 def fake_agy_isolated(entry, prompt, schema, worker_cwd, dirs, timeout, readonly=False):
                     seen_cwds.append((entry["model"], worker_cwd))
-                    return manifest_ok, ""
+                    return manifest_ok | {"task_id": "R1", "evidence": ["sample | local:demo | 2026-01-01 | line 1 | supported"]}, ""
 
                 with self.subTest(order=order_slug), \
                      mock.patch.dict(mod.ENGINES, {"codex": fake_codex, "agy": fake_agy_isolated}), \
@@ -881,6 +898,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                     self.assertIn(expected_err, err_buf.getvalue())
 
     def test_search_flags_and_local_override(self):
+        os.environ["CODEX_HOME"] = str(write_provider_config(self.tmp / "codex").parent)
         fake = self.tmp / "company"
         fake.mkdir()
         (fake / "workers.json").symlink_to(COMPANY_DIR / "workers.json")
@@ -904,6 +922,11 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                     self.crew.run_codex(entry, "brief", "schema", str(self.tmp), [], 10)
                 self.assertEqual(normal_err.getvalue(), "")
                 cmd = commands[-1]
+                config = worker_config(cmd)
+                self.assertEqual(config["model_provider"], "huynhhao-server", role)
+                self.assertEqual(config["model_providers"]["huynhhao-server"]["base_url"], ENDPOINT, role)
+                self.assertIn("--ignore-user-config", cmd)
+                self.assertIn("--ignore-rules", cmd)
                 self.assertEqual(cmd.count("--web-search"), 1)
                 self.assertEqual(
                     cmd[cmd.index("--web-search"):cmd.index("--web-search") + 2],
@@ -947,17 +970,22 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertNotIn("sk-proj-1234567890abcdef1234", gate["repo_or_channel"])
         self.assertEqual(ledger.review_round_limit("ops-pii", "business_reviewer", "DOC-0911223344", False)["rounds"], 0)
 
-    def test_agency_symlinks_install_and_uninstall(self):
+    def test_department_symlinks_install_and_uninstall(self):
         home, env = self.gemini_install_environment()
         source = (REPO_DIR / "install.sh").read_text().split("<<'PY'\n")[2].split("\nPY\n")[0]
         result = subprocess.run([sys.executable, "-I", "-", str(REPO_DIR), str(home), "apply", "1", "1", "1"],
                                 input=source, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        links = [home / parent / "agency" for parent in
-                 (".claude/skills", ".codex/skills", ".gemini/config/skills")]
+        departments = ("engineering", "marketing", "agency")
+        links = [home / parent / name for parent in (".claude/skills", ".gemini/config/skills")
+                 for name in departments]
         for link in links:
             self.assertTrue(link.is_symlink())
-            self.assertEqual(link.resolve(), (REPO_DIR / "skills/agency").resolve())
+            self.assertEqual(link.resolve(), (REPO_DIR / "skills" / link.name).resolve())
+        for name in departments:
+            self.assertFalse(os.path.lexists(home / ".codex/skills" / name))
+            self.assertTrue((home / ".claude/company/skills" / name / "SKILL.md").samefile(
+                REPO_DIR / "skills" / name / "SKILL.md"))
         removed = subprocess.run(["bash", str(REPO_DIR / "uninstall.sh"), "--yes"],
                                  env=env, capture_output=True, text=True)
         self.assertEqual(removed.returncode, 0, removed.stderr)
@@ -1021,7 +1049,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         def fake_codex(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
             # Sibling modified b.tsx concurrently, NOT a.py
             (Path(cwd) / "b.tsx").write_text("export const B = 2;\n", encoding="utf-8")
-            return None, "ERROR: You've hit your usage limit"
+            return None, self.crew.dispatch_guard.NotStarted("ERROR: You've hit your usage limit")
 
         def fake_agy(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
             (Path(cwd) / "a.py").write_text("x = 2\n", encoding="utf-8")
@@ -1055,13 +1083,14 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 return None, "crash mid-edit"
 
             with mock.patch.dict(self.crew.ENGINES, {"codex": dirty_codex, "agy": fake_agy}):
-                code2, out2 = self.crew.run_task("coder", brief, workers, chains, parallel_count=2, slot=1)
+                code2, out2 = self.crew.run_task("coder", brief, workers, chains, parallel_count=2, slot=1, explicit_run="dirty-scope")
             self.assertEqual(code2, 1)
             self.assertIn("files changed before failing; not falling back", out2)
         finally:
             os.chdir(old_cwd)
 
     def test_readonly_sandbox_and_recursion_guard(self):
+        os.environ["CODEX_HOME"] = str(write_provider_config(self.tmp / "codex").parent)
         captured = {}
 
         def fake_run(cmd, **kwargs):
@@ -1083,6 +1112,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 readonly=True,
             )
         sb_idx = captured["cmd"].index("--sandbox") + 1
+        self.assertEqual(worker_config(captured["cmd"])["model_provider"], "huynhhao-server")
         self.assertEqual(captured["cmd"][sb_idx], "read-only")
         self.assertNotIn("--add-dir", captured["cmd"])
         self.assertEqual(captured["env"].get("CREW_WORKER"), "1")
@@ -1126,7 +1156,9 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 stderr = StringIO()
                 with (
                     mock.patch.dict(self.crew.ENGINES, codex=engine, agy=engine),
-                    mock.patch.dict(os.environ, CREW_RUN_ID="fallback-run"),
+                    # The planner cases deliberately plant a fake WAL symlink. Keep the ledger separate.
+                    mock.patch.dict(os.environ, CREW_RUN_ID="fallback-run",
+                                    CREW_LEDGER_DB=str(self.tmp / "planner-state" / "ledger.sqlite")),
                     redirect_stderr(stderr),
                 ):
                     self.crew.run_task(role, brief, workers, chains, parallel_count=2)
@@ -1656,6 +1688,13 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         cockpit = self.tmp / "Cockpit Tools.app" / "cockpit cli"
         cockpit.parent.mkdir()
         cockpit.touch()
+        # An agent's mcpServers hides Antigravity's global servers unless it names them too.
+        config = home / ".gemini/config"
+        (config / "plugins/docs").mkdir(parents=True)
+        (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {
+            "chrome-devtools": {"command": "npx", "env": {"TOKEN": "must-not-leak"}},
+            "cockpit-tools": {"command": "x"}, "off": {"command": "x", "disabled": True}}}))
+        (config / "plugins/docs/mcp_config.json").write_text(json.dumps({"mcpServers": {"api": {"url": "https://x.test"}}}))
         body = (REPO_DIR / "install.sh").read_text().split("<<'PY'\n")[2].split("\nPY\n")[0]
         for path, present in ((str(cockpit), True), (str(self.tmp / "missing"), False)):
             result = subprocess.run([sys.executable, "-I", "-", str(REPO_DIR), str(home), "apply", "0", "1", "1", path],
@@ -1676,8 +1715,11 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
                 self.assertEqual(server["default_tools_approval_mode"], "writes")
                 self.assertEqual(list(server["tools"]), ["refresh_account_quota"])
                 self.assertIn("switch_account", server["enabled_tools"])
-                self.assertEqual(agents["Jarvis"], [{"name": "cockpit-tools", "command": server["command"],
-                                                     "args": server["args"], "enabledTools": server["enabled_tools"]}])
+                self.assertEqual(agents["Jarvis"], [
+                    {"name": "chrome-devtools"}, {"name": "docs_api"},
+                    {"name": "cockpit-tools", "command": server["command"],
+                     "args": server["args"], "enabledTools": server["enabled_tools"]}])
+                self.assertEqual(agents["Gem-Jarvis"], agents["Jarvis"])
 
     def test_cockpit_relay_releases_held_replies(self):
         cli = self.tmp / "cockpit"
@@ -1785,6 +1827,28 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         self.assertEqual(uninstalled.returncode, 0, uninstalled.stderr)
         self.assertFalse(lib_link.exists() or lib_link.is_symlink())
 
+    def test_failed_receipt_is_not_reported_as_success(self):
+        chain = {"code": [{"engine": "codex", "model": "m1"}]}
+        with mock.patch.dict(self.crew.ENGINES, codex=mock.Mock(return_value=(self.worker_manifest(), ""))), \
+             mock.patch.object(self.crew.dispatch_guard, "finish", side_effect=OSError("storage failure")):
+            code, reply = self.crew.run_task("coder", "Task T1", self.crew.workers(), chain,
+                                             explicit_run="no-confirm")
+        self.assertEqual(code, 1)
+        self.assertIn("outcome_unknown", reply)
+        self.assertEqual(json.loads(reply.splitlines()[0])["status"], "blocked")
+
+    def test_interrupted_response_needs_reconciliation(self):
+        chain = {"code": [{"engine": "codex", "model": "m1"}, {"engine": "agy", "model": "m2"}]}
+        fallback = mock.Mock(side_effect=AssertionError("cannot retry after losing the connection"))
+        with mock.patch.dict(self.crew.ENGINES, codex=lambda *a, **k: (None, "stream disconnected before completion"),
+                             agy=fallback):
+            for _ in range(2):
+                code, reply = self.crew.run_task("coder", "Task T1", self.crew.workers(), chain,
+                                                 explicit_run="connection")
+                self.assertEqual(code, 1, reply)
+                self.assertIn("outcome_unknown", reply)
+        fallback.assert_not_called()
+
     def test_crew_ledger_integration_auto_gates_and_failure_classification(self):
         from lib import run_ledger
 
@@ -1802,7 +1866,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
         db_path = self.runs / "ledger.sqlite"
 
         def blocked_codex(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
-            return None, "Error: Violation of terms of service on this account"
+            return None, self.crew.dispatch_guard.NotStarted("Error: Violation of terms of service on this account")
 
         def decision_agy(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
             return {
@@ -1823,7 +1887,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             brief1 = "Task P2-T3 (spec: /tmp/.cache/company-runs/orca-demo/spec.md). Goal: test ledger. Files: app.py"
             with mock.patch.dict(self.crew.ENGINES, {"codex": blocked_codex, "agy": decision_agy}):
                 code, out = self.crew.run_task("coder", brief1, workers, chains, parallel_count=1, slot=0)
-            self.assertEqual(code, 0, out)
+            self.assertEqual(code, 1, out)
             # Still prints exactly 2 lines (compact JSON + status line)
             self.assertEqual(len(out.strip().splitlines()), 2)
 
@@ -1851,7 +1915,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             attempts = ledger.list_attempts(window_hours=24.0)
             outcomes = {(a["engine"], a["model"]): a["outcome"] for a in attempts}
             self.assertEqual(outcomes[("codex", "m1")], "account_blocked")
-            self.assertEqual(outcomes[("agy", "m2")], "ok")
+            self.assertEqual(outcomes[("agy", "m2")], "failed")
 
             gates = ledger.list_needs_you(status="pending", source="worker_decision")["items"]
             self.assertEqual(len(gates), 1)
@@ -1861,7 +1925,7 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
 
             # Case B: quota_exceeded + cooldown_skip + 2nd failure triggers worker_failure gate
             def quota_fail(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
-                return None, "HTTP 429 rate limit exceeded"
+                return None, self.crew.dispatch_guard.NotStarted("HTTP 429 rate limit exceeded")
 
             brief2 = "Task T-FAIL (spec: /tmp/.cache/company-runs/orca-demo/spec.md). Goal: retry test"
             with mock.patch.dict(self.crew.ENGINES, {"codex": quota_fail, "agy": quota_fail}):
@@ -1903,31 +1967,20 @@ class CrewAndCompanyTestSuite(unittest.TestCase):
             self.assertEqual(len(cd_gates), 1)
             self.assertEqual(cd_gates[0]["task_id"], "T-DIRTY")
 
-            # Case D: broken/symlink ledger DB must never crash worker execution
+            # Case D: broken storage must stop dispatch before provider execution
             subprocess.run(["git", "checkout", "--", "app.py"], cwd=repo, check=True)
             bad_db = self.tmp / "bad_ledger_symlink.sqlite"
             os.symlink(self.tmp / "nonexistent.sqlite", bad_db)
 
-            def ok_codex(entry, prompt, schema, cwd, dirs, timeout, readonly=False):
-                return {
-                    "task_id": "T-RESILIENT",
-                    "status": "completed",
-                    "summary": "Succeeded despite bad ledger DB",
-                    "files_changed": [],
-                    "tests": [],
-                    "evidence": ["ok"],
-                    "risks": [],
-                    "requires_decision": False,
-                    "next_action": "none",
-                }, ""
-
+            provider = mock.Mock(side_effect=AssertionError("no dispatch without a receipt"))
             with mock.patch.dict(os.environ, {"CREW_LEDGER_DB": str(bad_db)}):
-                with mock.patch.dict(self.crew.ENGINES, {"codex": ok_codex}):
-                    code_ok, out_ok = self.crew.run_task(
+                with mock.patch.dict(self.crew.ENGINES, codex=provider, agy=provider):
+                    code, result = self.crew.run_task(
                         "coder", "Task T-RESILIENT ok", workers, chains, parallel_count=1, slot=0
                     )
-            self.assertEqual(code_ok, 0, out_ok)
-            self.assertIn("manifest=ok", out_ok)
+            self.assertEqual(code, 1, result)
+            self.assertIn("worker not started", result)
+            provider.assert_not_called()
         finally:
             os.chdir(old_cwd)
 
